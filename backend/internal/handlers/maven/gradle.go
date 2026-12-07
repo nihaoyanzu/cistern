@@ -6,7 +6,7 @@ import (
 )
 
 var (
-	gradleQuotedGAVRe = regexp.MustCompile(`(?i)\b(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile|runtime)\s*[\(]?\s*['"]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9._+-]+)['"]`)
+	gradleQuotedGAVRe = regexp.MustCompile(`(?i)\b(?:androidTest|test)?(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile|runtime)\s*[\(]?\s*['"]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9._+-]+)['"]`)
 	gradleMapGroupRe  = regexp.MustCompile(`(?i)\bgroup\s*:\s*['"]([^'"]+)['"]`)
 	gradleMapNameRe   = regexp.MustCompile(`(?i)\bname\s*:\s*['"]([^'"]+)['"]`)
 	gradleMapVerRe    = regexp.MustCompile(`(?i)\bversion\s*:\s*['"]([^'"]+)['"]`)

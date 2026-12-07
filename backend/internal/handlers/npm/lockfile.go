@@ -151,10 +151,11 @@ func ReconstructTarballURL(name, version string) string {
 }
 
 var (
-	pnpmPkgHeaderRe       = regexp.MustCompile(`(?m)^ {2}('([^']+)'|"([^"]+)"|([^:\n]+)): *$`)
-	pnpmIntegrityRe       = regexp.MustCompile(`(?m)^\s+integrity:\s*(\S+)`)
-	pnpmTarballRe         = regexp.MustCompile(`(?m)^\s+tarball:\s*(\S+)`)
-	pnpmResolutionBlockRe = regexp.MustCompile(`(?ms)^ {2}(?:'([^']+)'|"([^"]+)"|([^:\n]+)):.*?(?:\n {4}resolution: \{([^}]*)\}|\n {4}resolution:\n((?: {6}.+\n)*))`)
+	// 包头必须恰好缩进两格，且首字符不能再看成缩进，避免把
+	// `    engines:` / `    peerDependencies:` 之类的子字段误当成包。
+	// 续行只取 4 空格以上的行，不用 dotall，避免跨过空行吞掉下一个包。
+	pnpmPkgHeaderRe = regexp.MustCompile(`(?m)^ {2}(?:'([^']+)'|"([^"]+)"|([^ \n:][^:\n]*)): *$`)
+	pnpmBlockRe     = regexp.MustCompile(`(?m)^ {2}(?:'([^']+)'|"([^"]+)"|([^ \n:][^:\n]*)):[^\n]*\n((?: {4}[^\n]*\n)*)`)
 )
 
 func parsePnpmLockYAML(s string) ([]string, []string) {
@@ -178,26 +179,30 @@ func parsePnpmLockYAML(s string) ([]string, []string) {
 		urls = append(urls, u)
 	}
 
-	// 优先用 resolution 块
-	for _, m := range pnpmResolutionBlockRe.FindAllStringSubmatch(s, -1) {
+	// 逐块扫描 2 空格缩进的包条目，块内查找 tarball / resolution。
+	for _, m := range pnpmBlockRe.FindAllStringSubmatch(s, -1) {
 		key := firstNonEmpty(m[1], m[2], m[3])
-		inline := m[4]
-		block := m[5]
-		resText := inline
-		if resText == "" {
-			resText = block
-		}
-		if tb := findYAMLValue(resText, "tarball"); tb != "" {
+		body := m[4]
+		if tb := findYAMLValue(body, "tarball"); tb != "" {
 			add(tb)
 			continue
 		}
+		// importer / settings 等非包条目没有 resolution，直接跳过，
+		// 避免把依赖声明误当成可下载包。
+		if findYAMLValue(body, "resolution") == "" && !strings.Contains(body, "resolution:") {
+			continue
+		}
 		name, ver := splitPnpmPackageKey(key)
-		if name != "" && ver != "" {
-			if u := ReconstructTarballURL(name, ver); u != "" {
-				add(u)
-			} else {
+		if name == "" || ver == "" {
+			if key != "" {
 				skipped = append(skipped, key)
 			}
+			continue
+		}
+		if u := ReconstructTarballURL(name, ver); u != "" {
+			add(u)
+		} else {
+			skipped = append(skipped, key)
 		}
 	}
 
@@ -205,7 +210,7 @@ func parsePnpmLockYAML(s string) ([]string, []string) {
 		return urls, skipped
 	}
 
-	// 回退：扫 packages 段下的 key
+	// 回退：扫 packages 段下的 key（无 resolution 的旧 lockfile）
 	inPackages := false
 	for _, line := range strings.Split(s, "\n") {
 		trim := strings.TrimSpace(line)
@@ -221,7 +226,7 @@ func parsePnpmLockYAML(s string) ([]string, []string) {
 			continue
 		}
 		if m := pnpmPkgHeaderRe.FindStringSubmatch(line); m != nil {
-			key := firstNonEmpty(m[2], m[3], m[4])
+			key := firstNonEmpty(m[1], m[2], m[3])
 			name, ver := splitPnpmPackageKey(key)
 			if name != "" && ver != "" {
 				if u := ReconstructTarballURL(name, ver); u != "" {
@@ -229,11 +234,7 @@ func parsePnpmLockYAML(s string) ([]string, []string) {
 				}
 			}
 		}
-		if m := pnpmTarballRe.FindStringSubmatch(line); m != nil {
-			add(m[1])
-		}
 	}
-	_ = pnpmIntegrityRe
 	return urls, skipped
 }
 
@@ -250,22 +251,40 @@ func splitPnpmPackageKey(key string) (name, version string) {
 	key = strings.TrimSpace(key)
 	key = strings.Trim(key, `"'`)
 	// 形式: /lodash@4.17.21 或 lodash@4.17.21 或 /@babel/core@7.0.0(@babel/...)
+	// 旧版 v5 也可能出现 /lodash/4.17.21 形式。
 	key = strings.TrimPrefix(key, "/")
 	// 去掉 peer 后缀 (@...)
 	if i := strings.Index(key, "("); i >= 0 {
 		key = key[:i]
 	}
 	if strings.HasPrefix(key, "@") {
-		// @scope/name@version
+		// @scope/name@version；旧版也可能是 @scope/name/1.2.3
 		if i := strings.LastIndex(key, "@"); i > 0 {
-			return key[:i], key[i+1:]
+			name, version = key[:i], key[i+1:]
+		} else if i := strings.LastIndex(key, "/"); i > 2 {
+			name, version = key[:i], key[i+1:]
 		}
+	} else if i := strings.LastIndex(key, "@"); i > 0 {
+		name, version = key[:i], key[i+1:]
+	} else if i := strings.LastIndex(key, "/"); i > 0 {
+		// /name/1.2.3（pnpm v5）：最后一段为版本
+		if numericVersion(key[i+1:]) {
+			name, version = key[:i], key[i+1:]
+		}
+	}
+	if !looksLikePackageName(name) || version == "" {
 		return "", ""
 	}
-	if i := strings.LastIndex(key, "@"); i > 0 {
-		return key[:i], key[i+1:]
+	return name, version
+}
+
+// numericVersion 粗略判断一段文本是否以数字版本号开头（1、1.2.3、1.0.0-beta）。
+func numericVersion(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
 	}
-	return "", ""
+	return s[0] >= '0' && s[0] <= '9'
 }
 
 func firstNonEmpty(ss ...string) string {

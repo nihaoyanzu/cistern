@@ -194,9 +194,12 @@ func looksLikePackageName(name string) bool {
 	}
 	if strings.HasPrefix(name, "@") {
 		parts := strings.Split(name, "/")
-		return len(parts) == 2 && parts[0] != "@" && parts[1] != ""
+		if len(parts) != 2 || len(parts[0]) < 2 || parts[1] == "" {
+			return false
+		}
+		return !strings.Contains(parts[0][1:], "@") && !strings.Contains(parts[1], "@")
 	}
-	return !strings.Contains(name, "/")
+	return !strings.Contains(name, "/") && !strings.Contains(name, "@")
 }
 
 func splitNPMAt(raw string) (name, version string, ok bool) {
@@ -365,6 +368,14 @@ func npmVersionSatisfiesAnd(version, spec string) bool {
 	if spec == "*" || spec == "x" || spec == "X" {
 		return v.Pre == ""
 	}
+	// 连字符范围：1.2.0 - 1.6.0 / 1.2 - 1.6
+	if ok, matched := npmSatisfiesHyphen(version, spec); ok {
+		return matched
+	}
+	// x-range / 部分版本：1.x、1.2.x、1、1.2
+	if isXRangeSpec(spec) {
+		return npmXRangeMatch(version, spec)
+	}
 	// 空格分隔的复合约束：>=1.2.0 <2.0.0
 	if strings.ContainsAny(spec, " \t") && (strings.Contains(spec, ">=") || strings.Contains(spec, "<") || strings.Contains(spec, ">")) {
 		for _, tok := range strings.Fields(spec) {
@@ -375,6 +386,82 @@ func npmVersionSatisfiesAnd(version, spec string) bool {
 		return true
 	}
 	return npmVersionSatisfiesOne(version, spec)
+}
+
+// npmSatisfiesHyphen 处理 "1.2.0 - 1.6.0" 形式的连字符范围。
+// 返回 (是否连字符范围, 是否满足)。上界不足三段时按 npm 语义取该前缀的闭区间。
+func npmSatisfiesHyphen(version, spec string) (bool, bool) {
+	i := strings.Index(spec, " - ")
+	if i < 0 {
+		return false, false
+	}
+	lo := strings.TrimSpace(spec[:i])
+	hi := strings.TrimSpace(spec[i+3:])
+	if !parseNPMVer(lo).Valid || !parseNPMVer(hi).Valid {
+		return true, false
+	}
+	v := parseNPMVer(version)
+	if !v.Valid || npmVersionLess(version, lo) {
+		return true, false
+	}
+	h := parseNPMVer(hi)
+	switch strings.Count(hi, ".") {
+	case 0:
+		return true, v.Major <= h.Major
+	case 1:
+		return true, v.Major < h.Major || (v.Major == h.Major && v.Minor <= h.Minor)
+	default:
+		return true, !npmVersionLess(hi, version)
+	}
+}
+
+// isXRangeSpec 判断约束是否为 x-range / 部分版本（1.x、1.2.x、1、1.2）。
+func isXRangeSpec(spec string) bool {
+	if spec == "" || strings.ContainsAny(spec, "^~<>=| ") {
+		return false
+	}
+	for _, p := range strings.Split(spec, ".") {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "x" || p == "X" || p == "*" {
+			continue
+		}
+		if _, err := strconv.Atoi(p); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func npmXRangeMatch(version, spec string) bool {
+	v := parseNPMVer(version)
+	if !v.Valid {
+		return false
+	}
+	nums := []int{}
+	for _, p := range strings.Split(strings.TrimSpace(spec), ".") {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "x" || p == "X" || p == "*" {
+			break
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return false
+		}
+		nums = append(nums, n)
+	}
+	if len(nums) == 0 {
+		return true
+	}
+	if v.Major != nums[0] {
+		return false
+	}
+	if len(nums) > 1 && v.Minor != nums[1] {
+		return false
+	}
+	if len(nums) > 2 && v.Patch != nums[2] {
+		return false
+	}
+	return true
 }
 
 func npmVersionSatisfiesOne(version, spec string) bool {
