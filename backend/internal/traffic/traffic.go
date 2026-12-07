@@ -62,13 +62,14 @@ type Recorder struct {
 	down atomic.Uint64
 	up   atomic.Uint64
 
-	mu      sync.Mutex
-	samples []sample
-	recent  []Access
-	dirty   bool
-	store   *store.Store
-	stop    chan struct{}
-	done    chan struct{}
+	mu        sync.Mutex
+	samples   []sample
+	recent    []Access
+	dirty     bool
+	store     *store.Store
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func New(st *store.Store) *Recorder {
@@ -162,11 +163,9 @@ func (r *Recorder) loop() {
 }
 
 func (r *Recorder) Close() {
-	select {
-	case <-r.stop:
-	default:
-		close(r.stop)
-	}
+	// 多路退出（HTTP 关闭、后台清理、测试并发）都可能调用 Close；
+	// 用 Once 保证 stop 只关闭一次，否则并发调用会 panic: close of closed channel。
+	r.closeOnce.Do(func() { close(r.stop) })
 	<-r.done
 }
 
@@ -382,3 +381,6 @@ func (w *CountWriter) Flush() {
 		f.Flush()
 	}
 }
+
+// Unwrap 让 http.ResponseController 能穿透包装取到底层连接（Hijack/SetWriteDeadline）。
+func (w *CountWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

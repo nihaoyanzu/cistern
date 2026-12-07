@@ -369,15 +369,16 @@ func (p *PlatformLimiter) AcquireConn(ctx context.Context, interactive bool) err
 }
 
 func (p *PlatformLimiter) ReleaseConn() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// 与 ApplyConfig 重建 connSem 串行：非阻塞接收不会死锁。
 	select {
 	case <-p.connSem:
 	default:
 	}
-	p.mu.Lock()
 	if p.activeConns > 0 {
 		p.activeConns--
 	}
-	p.mu.Unlock()
 }
 
 func (p *PlatformLimiter) WaitNClass(ctx context.Context, n int, class TrafficClass) error {
@@ -396,7 +397,11 @@ func (p *PlatformLimiter) WaitPrefetch(ctx context.Context, n int, idleRatio flo
 	if n <= 0 {
 		return nil
 	}
-	mbps := p.cfg.EffectiveBandwidthMbps(time.Now())
+	p.mu.Lock()
+	cfg := p.cfg
+	lim := p.bandwidth
+	p.mu.Unlock()
+	mbps := cfg.EffectiveBandwidthMbps(time.Now())
 	if mbps <= 0 {
 		return nil
 	}
@@ -416,7 +421,7 @@ func (p *PlatformLimiter) WaitPrefetch(ctx context.Context, n int, idleRatio flo
 		case <-timer.C:
 		}
 	}
-	return p.waitLimiter(ctx, n, p.bandwidth, "prefetch")
+	return p.waitLimiter(ctx, n, lim, "prefetch")
 }
 
 func (p *PlatformLimiter) syncPrefetchLimit(mbps float64) {
