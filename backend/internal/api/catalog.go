@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	pypihandler "github.com/nihaoyanzu/cistern/internal/handlers/pypi"
+	"github.com/nihaoyanzu/cistern/internal/platform"
 )
 
 // 包名列表独立于索引 HTML 缓存：落盘后重启可直接用，到期再后台刷新
@@ -33,9 +34,22 @@ func (s *Server) catalogPath() string {
 	return filepath.Join(s.catalogDir(), catalogFileName)
 }
 
+// pypiSimpleRoot 由上游地址推导 simple 根索引。
+// 上游可能配成站点根（https://pypi.org），也可能已带 /simple（pip 用法），
+// 后者再拼 /simple 会得到 https://pypi.org/simple/simple/ ——那是名为 simple 的包的索引，恒为空。
+func pypiSimpleRoot(upstream string) string {
+	up := strings.TrimRight(strings.TrimSpace(upstream), "/")
+	if up == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(up), "/simple") {
+		return up + "/"
+	}
+	return up + "/simple/"
+}
+
 func (s *Server) catalogRootURL() string {
-	pypi := s.cfg.Get().Platforms["pypi"]
-	return strings.TrimRight(pypi.Upstream, "/") + "/simple/"
+	return pypiSimpleRoot(s.cfg.Get().Platforms["pypi"].Upstream)
 }
 
 // StartCatalog 启动时加载落盘索引，并定时/按需后台刷新
@@ -84,6 +98,11 @@ func (s *Server) catalogMetaJSON() map[string]any {
 		"catalog_ready":      ready,
 		"catalog_refreshing": refreshing,
 		"catalog_error":      lastErr,
+	}
+	if refreshing {
+		// 首次拉取可能持续数分钟，给出真实进度而不是无限「拉取中」
+		out["catalog_pull_done"] = s.catalogPulled.Load()
+		out["catalog_pull_total"] = s.catalogTotal.Load()
 	}
 	if !at.IsZero() {
 		out["catalog_updated_at"] = at.Format(time.RFC3339)
@@ -195,11 +214,23 @@ func (s *Server) refreshCatalog() {
 	root := s.catalogRootURL()
 	s.log.Info("refreshing package catalog", zap.String("url", root))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// 根索引体积很大（数十 MB），慢链路下 10 分钟容易被截断
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
+	// 进度供管理台展示：已收压缩字节 / 压缩总长
+	s.catalogPulled.Store(0)
+	s.catalogTotal.Store(0)
+	defer func() {
+		s.catalogPulled.Store(0)
+		s.catalogTotal.Store(0)
+	}()
+
 	// TTL=0：不把巨型根索引塞进通用包缓存；包名列表自有落盘文件
-	body, _, err := s.dl.FetchSimpleIndex(ctx, root, "pypi", 0, true)
+	body, err := s.dl.FetchBigIndex(ctx, root, func(done, total int64) {
+		s.catalogPulled.Store(done)
+		s.catalogTotal.Store(total)
+	})
 	if err != nil {
 		s.log.Warn("package catalog refresh failed", zap.Error(err))
 		s.catalogMu.Lock()
@@ -207,10 +238,28 @@ func (s *Server) refreshCatalog() {
 		s.catalogMu.Unlock()
 		return
 	}
+	if raw, gzErr := platform.MaybeGunzip(body); gzErr == nil {
+		body = raw
+	}
 
 	names := pypihandler.ExtractPackageNames(body)
+	if len(names) == 0 {
+		// 兜底：上游返回 JSON（PEP 691）或我们自己解压后仍是压缩流时，换用通用抓取路径再试一次
+		if alt, _, altErr := s.dl.FetchSimpleIndex(ctx, root, "pypi", 0, true); altErr == nil && len(alt) > 0 {
+			names = pypihandler.ExtractPackageNames(alt)
+		}
+	}
 	sort.Strings(names)
 	at := time.Now()
+
+	if len(names) == 0 {
+		// 上游返回错误页/空索引时保留已有目录：否则一次抖动就会清空检索库
+		s.catalogMu.Lock()
+		s.catalogLastErr = "upstream returned no package names"
+		s.catalogMu.Unlock()
+		s.log.Warn("package catalog refresh returned no names", zap.String("url", root))
+		return
+	}
 
 	s.catalogMu.RLock()
 	progressive := len(s.catalogNames) == 0

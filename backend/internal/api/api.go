@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -58,6 +59,8 @@ type Server struct {
 	catalogAt         time.Time
 	catalogRefreshing bool
 	catalogLastErr    string
+	catalogPulled     atomic.Int64 // 根索引已收字节（压缩后）
+	catalogTotal      atomic.Int64 // 根索引压缩后总长；0 表示未知
 
 	searchCacheMu sync.Mutex
 	searchCache   map[string]searchCacheEntry

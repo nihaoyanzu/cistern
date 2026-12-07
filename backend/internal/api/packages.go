@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +17,9 @@ import (
 const (
 	defaultPackagePageSize = 20
 	maxPackagePageSize     = 100
+	// searchCacheTTL / searchCacheMaxEntries：目录检索结果短时缓存
+	searchCacheTTL        = 30 * time.Second
+	searchCacheMaxEntries = 256
 )
 
 type packageFile struct {
@@ -91,6 +95,14 @@ func (s *Server) listPackages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	names, matchTotal, catalogSize := s.searchCatalog(q, page, pageSize)
+	if matchTotal == 0 {
+		// 目录未就绪（首次几十分钟拉取）或确实无匹配时，直接探一次单包索引，
+		// 让搜索立刻可用，也兼顾刚发布、目录里还没有的新包。
+		if probed, ok := s.probePackageExists(r.Context(), q); ok {
+			names = []string{probed}
+			matchTotal = 1
+		}
+	}
 	local := s.localPackageIndex()
 	out := make([]packageSummary, 0, len(names))
 	for _, name := range names {
@@ -230,6 +242,31 @@ func (s *Server) deletePackageEntry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "key": key})
 }
 
+// probePackageExists 直接请求上游单包索引，确认包名是否真实存在。
+// 索引未就绪时的兜底，避免「索引拉取中」期间完全搜不到任何包。
+func (s *Server) probePackageExists(ctx context.Context, name string) (string, bool) {
+	if s.dl == nil || name == "" {
+		return "", false
+	}
+	cfg := s.cfg.Get()
+	pypi, ok := cfg.Platforms["pypi"]
+	if !ok {
+		return "", false
+	}
+	indexURL := pypihandler.SimpleIndexURL(pypi.Upstream, name)
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	body, _, err := s.dl.FetchSimpleIndex(probeCtx, indexURL, "pypi", cfg.Cache.IndexTTLSeconds, false)
+	if err != nil || len(body) == 0 {
+		return "", false
+	}
+	// 索引存在但没有发行文件（如已删除/占位包）不算有效结果
+	if len(pypihandler.ExtractArtifactRefs(body, indexURL)) == 0 {
+		return "", false
+	}
+	return name, true
+}
+
 func (s *Server) searchCatalog(q string, page, pageSize int) (pageNames []string, matchTotal, catalogSize int) {
 	s.catalogMu.RLock()
 	catalogSize = len(s.catalogNames)
@@ -260,7 +297,6 @@ func (s *Server) searchCatalog(q string, page, pageSize int) (pageNames []string
 }
 
 func (s *Server) rankedCatalogNames(q string) []string {
-	const searchCacheTTL = 30 * time.Second
 	s.searchCacheMu.Lock()
 	if e, ok := s.searchCache[q]; ok && time.Since(e.at) < searchCacheTTL {
 		out := e.names
@@ -307,6 +343,20 @@ func (s *Server) rankedCatalogNames(q string) []string {
 	out = append(out, contains...)
 
 	s.searchCacheMu.Lock()
+	// 结果缓存只做短时加速，必须有上界：否则每次不同查询都会留下一个全长结果列表
+	if len(s.searchCache) >= searchCacheMaxEntries {
+		for key, entry := range s.searchCache {
+			if time.Since(entry.at) >= searchCacheTTL {
+				delete(s.searchCache, key)
+			}
+		}
+		for len(s.searchCache) >= searchCacheMaxEntries {
+			for key := range s.searchCache {
+				delete(s.searchCache, key)
+				break
+			}
+		}
+	}
 	s.searchCache[q] = searchCacheEntry{names: out, at: time.Now()}
 	s.searchCacheMu.Unlock()
 	return out

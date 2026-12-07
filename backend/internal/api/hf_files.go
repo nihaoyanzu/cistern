@@ -14,6 +14,7 @@ import (
 
 	hfhandler "github.com/nihaoyanzu/cistern/internal/handlers/huggingface"
 	"github.com/nihaoyanzu/cistern/internal/platform"
+	"github.com/nihaoyanzu/cistern/internal/traffic"
 )
 
 func (s *Server) getHFFiles(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +118,24 @@ func (s *Server) downloadPackageEntry(w http.ResponseWriter, r *http.Request) {
 		name = path.Base(u.Path)
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
-	_, _ = s.dl.ServeCachedFile(w, entry, file, false, "", "HIT")
+	// 走 CountWriter，让管理台「从本地缓存下载」也计入下行分发速率并留一条访问记录；
+	// 否则这条路径完全绕过统计，仪表盘看不出有人在下文件。
+	cw := &traffic.CountWriter{ResponseWriter: w, Rec: s.traffic}
+	status := "ok"
+	if _, err := s.dl.ServeCachedFile(cw, entry, file, false, "", "HIT"); err != nil {
+		status = "error"
+	}
+	if s.traffic != nil {
+		s.traffic.Record(traffic.Access{
+			IP:       traffic.ClientIP(r),
+			Method:   r.Method,
+			Path:     name,
+			Platform: platformOfEntry(*entry),
+			Bytes:    cw.N,
+			Cache:    "HIT",
+			Status:   status,
+		})
+	}
 }
 
 func (s *Server) getPackageDownloadLink(w http.ResponseWriter, r *http.Request) {

@@ -201,13 +201,38 @@ func npmNameFromTarballPath(p string) string {
 	return ""
 }
 
+// npmVersionFromFilename 从 tarball 文件名取版本。
+// npm 约定为 <name>-<version>.tgz，且 name 自身可含连字符，
+// 因此从右往左找「第一个能解析成合法 semver 的后缀」，而不是简单取最后一个 - 之后的部分
+// （否则 1.0.0-beta.1 会被截成 beta.1）。
 func npmVersionFromFilename(base string) string {
 	base = strings.TrimSuffix(base, ".tgz")
-	// pkg-1.2.3 or pkg-name-1.2.3 — take last semver-ish segment after last -
-	if i := strings.LastIndex(base, "-"); i > 0 && i+1 < len(base) {
-		return base[i+1:]
+	parts := strings.Split(base, "-")
+	for i := 1; i < len(parts); i++ {
+		candidate := strings.Join(parts[i:], "-")
+		if looksLikeSemver(candidate) {
+			return candidate
+		}
 	}
 	return ""
+}
+
+// looksLikeSemver 判断字符串是否以数字开头且只含版本号允许的字符。
+func looksLikeSemver(v string) bool {
+	if v == "" || v[0] < '0' || v[0] > '9' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= '0' && c <= '9':
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c == '.' || c == '-' || c == '+':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) listLocalPlatformPackages(platform, q string, page, pageSize int) (out []packageSummary, total int) {
@@ -260,12 +285,9 @@ func (s *Server) listLocalPlatformPackages(platform, q string, page, pageSize in
 
 	names := make([]string, 0, len(byName))
 	for name := range byName {
-		if q != "" && !strings.Contains(strings.ToLower(name), q) {
-			continue
-		}
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	names = rankNameMatches(names, q)
 	total = len(names)
 	if page < 1 {
 		page = 1
@@ -368,6 +390,35 @@ func (s *Server) getLocalPlatformPackage(platform, name string) map[string]any {
 		"upstream":       nil,
 		"upstream_error": "",
 	}
+}
+
+// rankNameMatches 过滤并按 精确 > 前缀 > 包含 排序，同一档内按字典序。
+// 与 PyPI 目录检索的排序保持一致，避免本地平台只会给出纯字母序。
+func rankNameMatches(names []string, q string) []string {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		sort.Strings(names)
+		return names
+	}
+	var exact, prefix, contains []string
+	for _, name := range names {
+		lower := strings.ToLower(name)
+		switch {
+		case lower == q:
+			exact = append(exact, name)
+		case strings.HasPrefix(lower, q):
+			prefix = append(prefix, name)
+		case strings.Contains(lower, q):
+			contains = append(contains, name)
+		}
+	}
+	sort.Strings(prefix)
+	sort.Strings(contains)
+	out := make([]string, 0, len(exact)+len(prefix)+len(contains))
+	out = append(out, exact...)
+	out = append(out, prefix...)
+	out = append(out, contains...)
+	return out
 }
 
 func localNameEqual(platform, a, b string) bool {
