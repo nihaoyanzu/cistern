@@ -198,7 +198,7 @@ func (c *Checker) SnapshotProgress() Progress {
 func (c *Checker) apiClient() *http.Client {
 	proxy := ""
 	if c.cfg != nil {
-		proxy = c.cfg.Get().Server.UpstreamProxy
+		proxy = c.cfg.Get().Server.EffectiveUpstreamProxy()
 	}
 	return platform.NewOutboundClient(proxy, apiTimeout)
 }
@@ -207,7 +207,7 @@ func (c *Checker) apiClient() *http.Client {
 func (c *Checker) downloadClient() *http.Client {
 	proxy := ""
 	if c.cfg != nil {
-		proxy = c.cfg.Get().Server.UpstreamProxy
+		proxy = c.cfg.Get().Server.EffectiveUpstreamProxy()
 	}
 	cl := platform.NewOutboundClient(proxy, 60*time.Second)
 	cl.Timeout = 0 // 由 Apply 的 context 控制总时长

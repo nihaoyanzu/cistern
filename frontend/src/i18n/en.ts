@@ -494,6 +494,8 @@ export default {
     presets: 'Presets',
     accountHint: 'Signed in as {name}',
     upstreamProxy: 'Upstream Proxy',
+    upstreamProxyEnabled: 'Enable system proxy',
+    upstreamProxyHint: 'Disabling connects directly. The proxy address is kept for later use.',
     oldPassword: 'Current password',
     newPassword: 'New password',
     confirmPassword: 'Confirm new password',

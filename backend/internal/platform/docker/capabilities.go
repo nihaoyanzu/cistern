@@ -25,7 +25,7 @@ type DockerPlatform struct {
 func (p *DockerPlatform) tokens(cfg config.Config) *dockerhandler.TokenSource {
 	pcfg := cfg.Platforms["docker"]
 	svc := dockerhandler.AuthServiceFromRegistry(pcfg.Upstream)
-	proxy := strings.TrimSpace(cfg.Server.UpstreamProxy)
+	proxy := cfg.Server.EffectiveUpstreamProxy()
 	p.authMu.Lock()
 	defer p.authMu.Unlock()
 	if p.src != nil && p.svc == svc && p.proxy == proxy {

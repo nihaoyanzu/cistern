@@ -36,6 +36,7 @@ const form = reactive({
 /** 系统级字段：探测时只读带入，不在本页编辑 */
 const systemNet = reactive({
   upstream_proxy: '',
+  upstream_proxy_enabled: false,
 })
 
 /** 预取制品策略（scheduler.prefetch 中的平台相关字段，按模块页编辑） */
@@ -227,6 +228,7 @@ async function load() {
   try {
     const cfg: AppConfig = await api.getConfig()
     systemNet.upstream_proxy = cfg.server?.upstream_proxy || ''
+    systemNet.upstream_proxy_enabled = cfg.server?.upstream_proxy_enabled ?? !!systemNet.upstream_proxy
 
     for (const d of MODULES) {
       platformDrafts[d.id] = draftFromConfig(
@@ -354,7 +356,7 @@ async function testAccess() {
 
   try {
     const res = await api.testAccess({
-      upstream_proxy: systemNet.upstream_proxy || undefined,
+      upstream_proxy: systemNet.upstream_proxy_enabled ? systemNet.upstream_proxy : '',
       platforms,
     })
     const got = res.modules?.length

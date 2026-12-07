@@ -33,3 +33,32 @@ func TestFailedConfigUpdateKeepsPreviousSnapshot(t *testing.T) {
 		t.Fatalf("failed update changed live config to %q", got)
 	}
 }
+
+func TestUpstreamProxyEnabledPersistsAndMigrates(t *testing.T) {
+	legacy := merge(Bootstrap{}, RuntimeSettings{UpstreamProxy: "http://proxy.test:8080"})
+	if !legacy.Server.UpstreamProxyEnabled || legacy.Server.EffectiveUpstreamProxy() != "http://proxy.test:8080" {
+		t.Fatal("legacy proxy should remain enabled")
+	}
+	m, err := Open(Bootstrap{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(func(c *Config) {
+		c.Server.UpstreamProxy = "http://proxy.test:8080"
+		c.Server.UpstreamProxyEnabled = false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err = Open(Bootstrap{DataDir: m.boot.DataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	server := m.Get().Server
+	if server.UpstreamProxy != "http://proxy.test:8080" || server.UpstreamProxyEnabled || server.EffectiveUpstreamProxy() != "" {
+		t.Fatalf("disabled proxy not preserved: %+v", server)
+	}
+}

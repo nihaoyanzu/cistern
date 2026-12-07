@@ -24,11 +24,12 @@ type Bootstrap struct {
 
 // RuntimeSettings 存运营库，由管理页维护
 type RuntimeSettings struct {
-	UpstreamProxy string                    `json:"upstream_proxy"`
-	Cache         CacheConfig               `json:"cache"`
-	RateLimit     RateLimitConfig           `json:"rate_limit"`
-	Scheduler     SchedulerConfig           `json:"scheduler"`
-	Platforms     map[string]PlatformConfig `json:"platforms"`
+	UpstreamProxy        string                    `json:"upstream_proxy"`
+	UpstreamProxyEnabled *bool                     `json:"upstream_proxy_enabled,omitempty"`
+	Cache                CacheConfig               `json:"cache"`
+	RateLimit            RateLimitConfig           `json:"rate_limit"`
+	Scheduler            SchedulerConfig           `json:"scheduler"`
+	Platforms            map[string]PlatformConfig `json:"platforms"`
 }
 
 type Config struct {
@@ -41,11 +42,19 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	ProxyAddr     string `json:"proxy_addr"`
-	AdminAddr     string `json:"admin_addr"`
-	UpstreamProxy string `json:"upstream_proxy"`
+	ProxyAddr            string `json:"proxy_addr"`
+	AdminAddr            string `json:"admin_addr"`
+	UpstreamProxy        string `json:"upstream_proxy"`
+	UpstreamProxyEnabled bool   `json:"upstream_proxy_enabled"`
 	// PublicHost 仅请求期内由代理按访问 Host 填入，用于索引改写；不持久化、不对外暴露。
 	PublicHost string `json:"-"`
+}
+
+func (s ServerConfig) EffectiveUpstreamProxy() string {
+	if !s.UpstreamProxyEnabled {
+		return ""
+	}
+	return strings.TrimSpace(s.UpstreamProxy)
 }
 
 type CacheConfig struct {
@@ -323,7 +332,8 @@ func (m *Manager) persistConfigLocked(c Config) error {
 		platforms[name] = p
 	}
 	rt := RuntimeSettings{
-		UpstreamProxy: c.Server.UpstreamProxy,
+		UpstreamProxy:        c.Server.UpstreamProxy,
+		UpstreamProxyEnabled: &c.Server.UpstreamProxyEnabled,
 		Cache: CacheConfig{
 			MaxSizeGB:         c.Cache.MaxSizeGB,
 			IndexTTLSeconds:   c.Cache.IndexTTLSeconds,
@@ -341,11 +351,16 @@ func (m *Manager) persistConfigLocked(c Config) error {
 
 func merge(boot Bootstrap, rt RuntimeSettings) Config {
 	cacheDir := filepath.Join(boot.DataDir, "cache")
+	proxyEnabled := strings.TrimSpace(rt.UpstreamProxy) != ""
+	if rt.UpstreamProxyEnabled != nil {
+		proxyEnabled = *rt.UpstreamProxyEnabled
+	}
 	cfg := Config{
 		Server: ServerConfig{
-			ProxyAddr:     boot.ProxyAddr,
-			AdminAddr:     boot.AdminAddr,
-			UpstreamProxy: rt.UpstreamProxy,
+			ProxyAddr:            boot.ProxyAddr,
+			AdminAddr:            boot.AdminAddr,
+			UpstreamProxy:        rt.UpstreamProxy,
+			UpstreamProxyEnabled: proxyEnabled,
 		},
 		Cache: CacheConfig{
 			Dir:               cacheDir,

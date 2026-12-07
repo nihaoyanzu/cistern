@@ -84,7 +84,7 @@ func main() {
 
 	tr := traffic.New(cfgMgr.Store())
 	defer tr.Close()
-	dl := downloader.New(cacheMgr, limiters, cfg.Server.UpstreamProxy, log, func() float64 {
+	dl := downloader.New(cacheMgr, limiters, cfg.Server.EffectiveUpstreamProxy(), log, func() float64 {
 		return cfgMgr.Get().Scheduler.Prefetch.IdleQuotaRatio
 	}, tr)
 	dl.SetPrefetchGate(sched.PrefetchMayRun)

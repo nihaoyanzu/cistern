@@ -264,6 +264,7 @@ func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) {
 
 type configUpdate struct {
 	UpstreamProxy         *string                          `json:"upstream_proxy"`
+	UpstreamProxyEnabled  *bool                            `json:"upstream_proxy_enabled"`
 	Cache                 *config.CacheConfig              `json:"cache"`
 	CachePatch            *cacheConfigPatch                `json:"cache_patch"`
 	RateLimit             *config.RateLimitConfig          `json:"rate_limit"`
@@ -307,6 +308,12 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	err := s.cfg.Update(func(c *config.Config) {
 		if body.UpstreamProxy != nil {
 			c.Server.UpstreamProxy = *body.UpstreamProxy
+			if body.UpstreamProxyEnabled == nil {
+				c.Server.UpstreamProxyEnabled = strings.TrimSpace(*body.UpstreamProxy) != ""
+			}
+		}
+		if body.UpstreamProxyEnabled != nil {
+			c.Server.UpstreamProxyEnabled = *body.UpstreamProxyEnabled
 		}
 		if body.Cache != nil {
 			c.Cache.MaxSizeGB = body.Cache.MaxSizeGB
@@ -400,8 +407,8 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	if body.Cache != nil || body.CachePatch != nil {
 		s.cache.SetMaxSizeGB(cfg.Cache.MaxSizeGB)
 	}
-	if body.UpstreamProxy != nil && s.dl != nil {
-		s.dl.SetUpstreamProxy(cfg.Server.UpstreamProxy)
+	if (body.UpstreamProxy != nil || body.UpstreamProxyEnabled != nil) && s.dl != nil {
+		s.dl.SetUpstreamProxy(cfg.Server.EffectiveUpstreamProxy())
 	}
 	// 热开 ResumeOnIdle：武装按平台 idle resume，不强制清仍有 P0 的平台
 	if body.Scheduler != nil && !prevResumeOnIdle && cfg.Scheduler.Prefetch.ResumeOnIdle && s.sched != nil {

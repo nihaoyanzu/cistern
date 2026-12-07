@@ -494,6 +494,8 @@ export default {
     presets: '预设',
     accountHint: '当前用户：{name}',
     upstreamProxy: '上游代理',
+    upstreamProxyEnabled: '启用系统代理',
+    upstreamProxyHint: '关闭后直连上游，代理地址会保留，重新开启即可使用。',
     oldPassword: '当前密码',
     newPassword: '新密码',
     confirmPassword: '确认新密码',

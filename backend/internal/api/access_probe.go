@@ -41,7 +41,7 @@ func (s *Server) postAccessTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfg.Get()
-	upstreamProxy := cfg.Server.UpstreamProxy
+	upstreamProxy := cfg.Server.EffectiveUpstreamProxy()
 	if body.UpstreamProxy != nil {
 		upstreamProxy = *body.UpstreamProxy
 	}

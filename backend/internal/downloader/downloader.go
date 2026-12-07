@@ -115,7 +115,7 @@ func (e *Engine) CancelInFlight(key string) {
 
 func New(c *cache.Manager, lim *ratelimit.Registry, upstreamProxy string, log *zap.Logger, idleRatio func() float64, tr *traffic.Recorder) *Engine {
 	proxyState := &atomic.Value{}
-	initialProxy := outboundProxyState{}
+	initialProxy := outboundProxyState{direct: true}
 	if upstreamProxy != "" {
 		if parsed, err := url.Parse(upstreamProxy); err == nil && parsed.Scheme != "" && parsed.Host != "" {
 			initialProxy.url = parsed

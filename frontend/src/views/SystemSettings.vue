@@ -42,6 +42,7 @@ const tab = ref<'network' | 'rate' | 'concurrency' | 'download' | 'cache' | 'acc
 
 const form = reactive({
   upstream_proxy: '',
+  upstream_proxy_enabled: false,
   bandwidth_mbps: 0,
   max_concurrent: 20,
   max_connections: 80,
@@ -286,6 +287,7 @@ async function load() {
     const cfg: AppConfig = await api.getConfig()
 
     form.upstream_proxy = cfg.server?.upstream_proxy || ''
+    form.upstream_proxy_enabled = cfg.server?.upstream_proxy_enabled ?? !!form.upstream_proxy
     const rl = cfg.rate_limit
     form.bandwidth_mbps = rl?.bandwidth_mbps ?? 0
     form.max_concurrent = rl?.max_concurrent ?? 20
@@ -332,7 +334,7 @@ async function save() {
   saving.value = true
   try {
     if (tab.value === 'network') {
-      await api.putConfig({ upstream_proxy: form.upstream_proxy })
+      await api.putConfig({ upstream_proxy: form.upstream_proxy, upstream_proxy_enabled: form.upstream_proxy_enabled })
     } else if (tab.value === 'rate' || tab.value === 'concurrency') {
       const cfg = await api.getConfig()
       await api.putConfig({
@@ -504,9 +506,17 @@ onUnmounted(() => window.clearInterval(verifyPoll))
     >
       <form class="grid gap-4 sm:grid-cols-2" autocomplete="off" @submit.prevent>
         <div class="sm:col-span-2">
+          <label class="flex items-center gap-2 text-sm">
+            <input v-model="form.upstream_proxy_enabled" type="checkbox" class="accent-accent" />
+            {{ t('system.upstreamProxyEnabled') }}
+          </label>
+          <p class="mt-1 text-xs text-slate-500">{{ t('system.upstreamProxyHint') }}</p>
+        </div>
+        <div class="sm:col-span-2">
           <label class="ui-label">{{ t('system.upstreamProxy') }}</label>
           <input
             v-model="form.upstream_proxy"
+            :disabled="!form.upstream_proxy_enabled"
             class="ui-input"
             name="cistern-upstream-proxy"
             type="text"

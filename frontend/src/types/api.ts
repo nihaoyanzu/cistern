@@ -213,6 +213,7 @@ export interface MeResponse {
 export interface AppConfig {
   server: {
     upstream_proxy: string
+    upstream_proxy_enabled: boolean
   }
   cache: {
     max_size_gb: number

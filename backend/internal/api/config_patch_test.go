@@ -48,4 +48,12 @@ func TestConfigPatchesPreserveConcurrentPlatformFields(t *testing.T) {
 	if cfg.Get().Cache.ChunkTTLHours != chunkTTL {
 		t.Fatal("cache form overwrote chunk retention setting")
 	}
+	put(`{"upstream_proxy":"http://proxy.test:8080"}`)
+	if !cfg.Get().Server.UpstreamProxyEnabled {
+		t.Fatal("legacy proxy update did not enable proxy")
+	}
+	put(`{"upstream_proxy_enabled":false}`)
+	if cfg.Get().Server.UpstreamProxy != "http://proxy.test:8080" || cfg.Get().Server.EffectiveUpstreamProxy() != "" {
+		t.Fatal("disabling proxy lost its saved address or failed to disable it")
+	}
 }
