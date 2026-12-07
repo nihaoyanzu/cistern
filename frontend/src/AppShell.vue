@@ -801,7 +801,7 @@ function goAccount() {
             @click.stop="toggleUserMenu"
           >
             <span class="max-w-[7rem] truncate font-medium text-fg">
-              {{ session.username || t('common.notLoggedIn') }}
+              {{ session.username || (session.loaded ? t('common.notLoggedIn') : '…') }}
             </span>
             <svg
               class="h-3 w-3 shrink-0 text-muted transition-transform"

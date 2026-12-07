@@ -72,13 +72,17 @@ router.beforeEach((to) => {
   return true
 })
 
-router.afterEach((to) => {
+// 标题与 <html lang> 都依赖当前语言：切换语言时也要重算，
+// 否则英文界面里标签页标题仍是中文，且读屏/浏览器仍按中文处理。
+export function applyDocumentMeta(to: { meta: Record<string, unknown> }) {
+  const locale = String((i18n.global.locale as unknown as { value: string }).value)
+  document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN'
   const key = typeof to.meta.titleKey === 'string' ? to.meta.titleKey : ''
-  if (key) {
-    document.title = `${String(i18n.global.t(key))} · Cistern`
-  } else {
-    document.title = 'Cistern'
-  }
+  document.title = key ? `${String(i18n.global.t(key))} · Cistern` : 'Cistern'
+}
+
+router.afterEach((to) => {
+  applyDocumentMeta(to)
 })
 
 export default router

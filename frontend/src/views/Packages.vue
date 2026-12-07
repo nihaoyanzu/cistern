@@ -78,7 +78,8 @@ const pullProgress = computed(() => {
   const total = catalogPullTotal.value
   if (total > 0) {
     const pct = Math.min(100, Math.round((done / total) * 100))
-    return `${fmtBytes(done)} / ${fmtBytes(total)}（${pct}%）`
+    // 中英文通用：不要写死全角括号，英文界面会混出中文标点
+    return `${fmtBytes(done)} / ${fmtBytes(total)} · ${pct}%`
   }
   if (done > 0) return fmtBytes(done)
   return ''
@@ -176,12 +177,18 @@ function syncModuleFromRoute() {
 }
 
 let listSeq = 0
+// 目录首拉可能持续数十分钟，轮询期间后端单次搜索也可能很慢（含上游探针）；
+// 不用在途标记的话每 2 秒都会再叠一个请求，慢链路下会堆出十几条。
+let listInflight = false
 
 async function loadList(silent = false) {
+  // 静默轮询只在上一次结束后再发；用户输入触发的请求不受限制（序号保证结果有序）
+  if (silent && listInflight) return
   // 输入防抖 + 目录轮询下响应可能乱序返回，用序号丢弃过期结果
   const seq = ++listSeq
   const query = q.value.trim()
   if (!silent) loading.value = true
+  listInflight = true
   try {
     const res = await api.listPackages({
       q: query || undefined,
@@ -206,7 +213,11 @@ async function loadList(silent = false) {
   } catch (e: any) {
     if (seq === listSeq && !silent) toast.err(e.message || t('packages.searchFailed'))
   } finally {
-    if (seq === listSeq) loading.value = false
+    // 只有最新的那次请求能清在途标记/loading，避免旧请求提前放行下一次轮询
+    if (seq === listSeq) {
+      listInflight = false
+      loading.value = false
+    }
   }
 }
 
@@ -276,7 +287,12 @@ const {
   reset: resetVers,
 } = usePagination(versions, 36)
 
+let detailSeq = 0
+
 async function openPackage(name: string) {
+  // 连点两个包时，先发后到的旧响应会把详情覆盖成另一个包；用序号只认最后一次
+  const seq = ++detailSeq
+  const platform = moduleId.value
   selected.value = name
   selectedFileKeys.value = []
   detailLoading.value = true
@@ -284,15 +300,18 @@ async function openPackage(name: string) {
   resetFiles()
   resetVers()
   try {
-    detail.value = await api.getPackage(name, {
+    const res = await api.getPackage(name, {
       upstream: !isLocalMode.value && showUpstream.value,
-      platform: moduleId.value,
+      platform,
     })
+    if (seq !== detailSeq) return
+    detail.value = res
   } catch (e: any) {
+    if (seq !== detailSeq) return
     toast.err(e.message || t('packages.loadDetailFailed'))
     detail.value = null
   } finally {
-    detailLoading.value = false
+    if (seq === detailSeq) detailLoading.value = false
   }
 }
 

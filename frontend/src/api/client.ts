@@ -160,11 +160,17 @@ export const api = {
     if (cursor) query.set('cursor', cursor)
     return request<{ files: { path: string; size: number; url: string }[]; next_cursor: string }>(`/api/v1/hf/files?${query}`)
   },
-  downloadCached: async (key: string, _filename: string) => {
+  downloadCached: async (key: string, filename: string) => {
     const { url } = await request<{ url: string }>(`/api/v1/packages/entry/download?key=${encodeURIComponent(key)}`)
     const link = document.createElement('a')
     link.href = url
+    // 后端已带 Content-Disposition；这里补 download 属性做兜底，
+    // 并挂到 DOM 再点，避免部分浏览器忽略未挂载节点的 click()
+    if (filename) link.download = filename
+    link.rel = 'noopener'
+    document.body.appendChild(link)
     link.click()
+    link.remove()
   },
   prefetch: (urls: string[], text?: string, platform?: string) =>
     request<PrefetchResponse>('/api/v1/prefetch', {

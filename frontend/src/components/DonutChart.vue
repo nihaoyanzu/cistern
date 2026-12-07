@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { fmtBytes } from '@/lib/format'
+
+const { t } = useI18n()
 
 export type DonutSlice = {
   label: string
@@ -38,11 +41,11 @@ const arcs = computed(() => {
   const cx = props.size / 2
   const cy = props.size / 2
   let offset = 0
-  const t = total.value
-  if (t <= 0) {
+  const sum = total.value
+  if (sum <= 0) {
     return [
       {
-        label: '无数据',
+        label: t('common.noData'),
         color: 'var(--color-line)',
         dash: `${c}`,
         gap: '0',
@@ -60,7 +63,7 @@ const arcs = computed(() => {
   return props.slices
     .filter((s) => s.value > 0)
     .map((s) => {
-      const len = (s.value / t) * c
+      const len = (s.value / sum) * c
       const item = {
         label: s.label,
         color: s.color,
@@ -69,7 +72,7 @@ const arcs = computed(() => {
         offset,
         value: s.value,
         text: formatValue(s.value, s.display),
-        pct: (s.value / t) * 100,
+        pct: (s.value / sum) * 100,
         r,
         c,
         cx,
@@ -97,7 +100,7 @@ const legend = computed(() => {
 
 <template>
   <div class="flex flex-wrap items-center gap-5">
-    <svg :width="size" :height="size" class="shrink-0" role="img" :aria-label="centerLabel || '饼图'">
+    <svg :width="size" :height="size" class="shrink-0" role="img" :aria-label="centerLabel || t('common.chartAria')">
       <g :transform="`rotate(-90 ${size / 2} ${size / 2})`">
         <circle
           v-for="(a, i) in arcs"

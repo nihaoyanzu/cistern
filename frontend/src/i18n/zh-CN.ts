@@ -21,6 +21,7 @@ export default {
     notLoggedIn: '未登录',
     themeLight: '切换浅色',
     themeDark: '切换深色',
+    chartAria: '饼图',
     version: '版本',
     updateAvailable: '有新版本',
     updateChecking: '正在检测…',
@@ -40,6 +41,15 @@ export default {
     updateProgressTitle: '正在升级',
     updateProgressRestart: '正在重启服务，请稍候…',
     updateProgressWaiting: '等待服务恢复…',
+  },
+  hfPicker: {
+    title: '选择下载文件',
+    searchPlaceholder: '搜索文件或量化版本',
+    loading: '加载中…',
+    loadMore: '加载更多文件',
+    moreHint: '仍有更多文件；如需找齐匹配项，请继续加载。',
+    notFound: '未找到文件：{path}',
+    download: '下载所选文件（{n}）',
   },
   nav: {
     overview: '总览',

@@ -81,7 +81,8 @@
   --color-fg: #141a22;
   --color-accent: #1f7a5a;
   --color-accent-2: #2a9a78;
-  --color-warn: #9a6f12;
+  /* 亮色底上的文字对比度：白底/淡青底均需 ≥4.5，warn 原 #9a6f12 只有 3.8 */
+  --color-warn: #8a630f;
   --color-danger: #b83838;
   --color-ok: #247a4a;
   --color-btn-primary-text: #ffffff;
@@ -112,7 +113,8 @@
       #ffffff 45%,
       color-mix(in srgb, #ffffff 94%, #e8eef4) 100%
     );
-  --accent-fill: linear-gradient(135deg, var(--color-accent) 0%, var(--color-accent-2) 100%);
+  /* 主按钮是白字：渐变末端必须够深，accent-2 #2a9a78 上白字只有 3.5:1 */
+  --accent-fill: linear-gradient(135deg, #17624a 0%, var(--color-accent) 100%);
   --header-surface:
     linear-gradient(
       180deg,
@@ -127,14 +129,15 @@
     0 18px 40px rgba(15, 23, 42, 0.14);
   --shadow-modal: 0 12px 36px rgba(15, 23, 42, 0.16);
 
-  /* 模块色 */
-  --color-module-pypi: #1878c8;
-  --color-module-npm: #c93d18;
-  --color-module-docker: #1a9488;
-  --color-module-goproxy: #2a9a38;
-  --color-module-huggingface: #b8860a;
-  --color-module-maven: #a83d68;
-  --color-module-other: #6b7380;
+  /* 模块色：这些色同时用作白底上的前景文字（仪表盘数值、侧栏分组、模块接入），
+     必须满足 4.5:1，故比暗色主题更深；只调色相不变。 */
+  --color-module-pypi: #14659f;
+  --color-module-npm: #b1351a;
+  --color-module-docker: #0e6d64;
+  --color-module-goproxy: #1d7327;
+  --color-module-huggingface: #8a6306;
+  --color-module-maven: #96355c;
+  --color-module-other: #5c6472;
 
   color-scheme: light;
 }

@@ -185,7 +185,7 @@ onUnmounted(() => queueStore.stopPolling())
         </div>
         <p v-if="lastSkipped.length" class="text-xs text-muted">
           {{ t('prefetch.skippedLabel') }}{{ lastSkipped.slice(0, 5).join(' · ') }}
-          <span v-if="lastSkipped.length > 5"> 等 {{ lastSkipped.length }} 项</span>
+          <span v-if="lastSkipped.length > 5"> {{ t('prefetch.andMore', { n: lastSkipped.length }) }}</span>
         </p>
       </form>
     </section>

@@ -21,6 +21,7 @@ export default {
     notLoggedIn: 'Not logged in',
     themeLight: 'Switch to light',
     themeDark: 'Switch to dark',
+    chartAria: 'Chart',
     version: 'Version',
     updateAvailable: 'Update available',
     updateChecking: 'Checking…',
@@ -40,6 +41,15 @@ export default {
     updateProgressTitle: 'Upgrading',
     updateProgressRestart: 'Restarting service…',
     updateProgressWaiting: 'Waiting for service…',
+  },
+  hfPicker: {
+    title: 'Select files',
+    searchPlaceholder: 'Search files or quantizations',
+    loading: 'Loading…',
+    loadMore: 'Load more files',
+    moreHint: 'More files may match; load more to include them.',
+    notFound: 'File not found: {path}',
+    download: 'Download selected ({n})',
   },
   nav: {
     overview: 'Overview',
@@ -269,7 +279,7 @@ export default {
     submitFailed: 'Submit failed',
     emptyInput: 'Please paste prefetch content',
     skippedLabel: 'Skipped: ',
-    andMore: '{n} more',
+    andMore: 'and {n} more',
   },
   packages: {
     title: 'Packages',
