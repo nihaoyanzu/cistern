@@ -133,6 +133,12 @@ func FilterRequestHeaders(h http.Header) http.Header {
 		"Connection", "Proxy-Connection", "Keep-Alive",
 		"Proxy-Authenticate", "Proxy-Authorization", "Te",
 		"Trailer", "Transfer-Encoding", "Upgrade",
+		// 条件/区间头只属于「客户端 ↔ 本机」，透给上游会让 HEAD 探测拿到片段长度
+		// （Range: bytes=0-99 → HEAD 206 + Content-Length:100），
+		// 也会让回源 GET 变成 206，最终把片段当成完整文件写进缓存。
+		"Range", "If-Range",
+		"If-None-Match", "If-Modified-Since",
+		"If-Match", "If-Unmodified-Since",
 	} {
 		out.Del(k)
 	}

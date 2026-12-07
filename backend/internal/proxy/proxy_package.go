@@ -116,11 +116,15 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		}
 	}
 
+	var headLinkedDigest string
 	headProbe := func() (int64, string, string, *downloader.HubFileMeta, error) {
 		headCtx, headCancel := context.WithTimeout(prepareCtx, 15*time.Second)
 		defer headCancel()
 		headCtx, meta := downloader.WithHubFileMeta(headCtx)
-		size, ct, u, err := s.dl.Head(headCtx, origURL, headers)
+		size, ct, u, linked, err := s.dl.HeadProbe(headCtx, origURL, headers)
+		if linked != "" {
+			headLinkedDigest = linked
+		}
 		return size, ct, u, meta, err
 	}
 	// 上游已拿到 commit 时顺带补写本地缺头条目，下次 HIT 即可带 X-Repo-Commit
@@ -134,15 +138,6 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		}
 		_ = s.cache.SetRepoCommit(cacheKey, commit)
 	}
-	isAuthFail := func(err error) bool {
-		if err == nil {
-			return false
-		}
-		msg := strings.ToLower(err.Error())
-		return strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
-			strings.Contains(msg, "unauthorized") || strings.Contains(msg, "forbidden")
-	}
-
 	// HEAD 请求直接探测上游文件大小，绕过 task semaphore 避免被暂停的 prefetch 任务阻塞。
 	if r.Method == http.MethodHead {
 		size, ct, _, hubMeta, headErr := headProbe()
@@ -153,7 +148,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 			}
 		}
 		if headErr != nil {
-			http.Error(w, headErr.Error(), http.StatusBadGateway)
+			http.Error(w, headErr.Error(), upstreamErrorStatus(headErr))
 			return "miss", "proxy", headErr
 		}
 		if size <= 0 {
@@ -278,6 +273,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		Kind:           "package",
 		HasKnownSize:   hasSize,
 		KnownSize:      size,
+		LinkedDigest:   headLinkedDigest,
 		ExpectedSHA256: expectedSHA,
 		RangeHeader:    r.Header.Get("Range"),
 		OnAcquired:     onAcquired,
@@ -302,23 +298,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		if wrote {
 			return
 		}
-		code := http.StatusBadGateway
-		switch downloader.ErrorCode(err) {
-		case downloader.CodeAuthRequired, downloader.CodeAuthFailed:
-			code = http.StatusUnauthorized
-		case downloader.CodeForbidden:
-			code = http.StatusForbidden
-		case downloader.CodeNotFound:
-			code = http.StatusNotFound
-		}
-		if isAuthFail(err) && code == http.StatusBadGateway {
-			if strings.Contains(strings.ToLower(err.Error()), "403") || strings.Contains(strings.ToLower(err.Error()), "forbidden") {
-				code = http.StatusForbidden
-			} else {
-				code = http.StatusUnauthorized
-			}
-		}
-		http.Error(w, err.Error(), code)
+		http.Error(w, err.Error(), upstreamErrorStatus(err))
 	}
 
 	// 小型 PyPI 制品先完成整包校验，镜像摘要不符时可在向 pip 发包前回源纠错。
@@ -444,6 +424,9 @@ func (w *writeTrack) Flush() {
 		f.Flush()
 	}
 }
+
+// Unwrap 让 http.ResponseController 能穿透包装取到底层连接（Hijack/SetWriteDeadline）。
+func (w *writeTrack) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // backfillHFRepoCommit 对缺 X-Repo-Commit 的本地条目向上游 HEAD 补头并落盘。
 func (s *Server) backfillHFRepoCommit(ctx context.Context, entry *cache.Entry, rawURL string, headers http.Header) {

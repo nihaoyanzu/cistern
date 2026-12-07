@@ -29,7 +29,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request, m *route
 		}
 		return s.handleIndexFallbackProxy(w, r, m, prefetch, boost, onAcquired)
 	}
-
 	headers := platform.FilterRequestHeaders(r.Header)
 	opt := downloader.Options{
 		URL:           m.TargetURL,
@@ -58,12 +57,14 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request, m *route
 				}
 				return s.dl.ServeCachedFile(w, ent, f, boost, r.Header.Get("Range"), "STALE")
 			}
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, err.Error(), upstreamErrorStatus(err))
 			return "miss", err
 		}
 		return s.serveDownloadResult(w, res, boost)
 	}
-	label, err := s.dl.ServePackage(r.Context(), w, opt)
+	// ServePackage 会直接写响应；失败且未写头时必须补错误状态，否则客户端收到空的 200
+	tw := &writeTrack{ResponseWriter: w}
+	label, err := s.dl.ServePackage(r.Context(), tw, opt)
 	if err != nil {
 		if ent, f, ok := s.cache.OpenStale(cacheKey); ok {
 			defer f.Close()
@@ -71,6 +72,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request, m *route
 				onAcquired()
 			}
 			return s.dl.ServeCachedFile(w, ent, f, boost, r.Header.Get("Range"), "STALE")
+		}
+		if !tw.wrote {
+			http.Error(w, err.Error(), upstreamErrorStatus(err))
 		}
 	}
 	return label, err

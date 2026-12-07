@@ -94,6 +94,10 @@ func SumDBFetchURL(sumBase, path string) string {
 	if IsSumDBSupported(path) {
 		return ""
 	}
+	if base == "" {
+		// 没有 sum 上游时不能拼出相对路径，否则会拿 "/sumdb/..." 当 URL 去请求
+		return ""
+	}
 	if strings.Contains(strings.ToLower(base), "sum.golang.org") {
 		return SumDBUpstreamURL(base, path)
 	}

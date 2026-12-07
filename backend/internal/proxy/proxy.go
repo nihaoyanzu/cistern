@@ -257,6 +257,46 @@ func cacheLabelForErr(err error) string {
 	return "miss"
 }
 
+// upstreamErrorStatus 把下载器失败码映射为对外 HTTP 状态。
+// 优先保留 FailError 携带的真实上游状态（401/403/404），避免把 403 报成 401
+// 让客户端误以为需要重新认证。
+func upstreamErrorStatus(err error) int {
+	code := http.StatusBadGateway
+	switch downloader.ErrorCode(err) {
+	case downloader.CodeAuthRequired, downloader.CodeAuthFailed:
+		code = http.StatusUnauthorized
+	case downloader.CodeForbidden:
+		code = http.StatusForbidden
+	case downloader.CodeNotFound:
+		code = http.StatusNotFound
+	}
+	var fe *downloader.FailError
+	if errors.As(err, &fe) && fe != nil {
+		switch fe.Status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			code = fe.Status
+		}
+	}
+	if code == http.StatusBadGateway && isAuthFail(err) {
+		if strings.Contains(strings.ToLower(err.Error()), "403") ||
+			strings.Contains(strings.ToLower(err.Error()), "forbidden") {
+			code = http.StatusForbidden
+		} else {
+			code = http.StatusUnauthorized
+		}
+	}
+	return code
+}
+
+func isAuthFail(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
+		strings.Contains(msg, "unauthorized") || strings.Contains(msg, "forbidden")
+}
+
 func matchETag(inm, etag string) bool {
 	inm = strings.TrimSpace(inm)
 	if inm == "" || etag == "" {
