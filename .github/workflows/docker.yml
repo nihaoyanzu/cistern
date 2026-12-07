@@ -16,9 +16,9 @@ permissions:
 env:
   REGISTRY: ghcr.io
 
-# 同一仓库同时只跑一个 GHCR 构建，避免 latest / 版本号 / sha 落在不同 digest
+# 标签发布与分支校验使用不同队列，避免同时推送 main 和 tag 时发布任务被挤掉。
 concurrency:
-  group: docker-ghcr
+  group: docker-ghcr-${{ github.ref_type == 'tag' && 'release' || 'branch' }}
   cancel-in-progress: false
 
 jobs:
