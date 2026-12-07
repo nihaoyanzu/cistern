@@ -56,6 +56,8 @@ type Meta struct {
 	// DigestTrusted 为 true 时表示调用方已校验 Digest（如流式边下边 hash），
 	// Put 对已是 64 位 hex 的摘要不再整文件重读（大文件入库关键路径）。
 	DigestTrusted bool
+	DeleteEpoch   uint64
+	GuardDelete   bool
 }
 
 type Stats struct {
@@ -91,6 +93,9 @@ type Manager struct {
 	writeWG  sync.WaitGroup
 
 	layoutMigrate layoutMigrateStats
+	digestIndex   map[string]map[string]struct{}
+	deleteEpoch   map[string]uint64
+	activeGuards  map[string]int
 }
 
 var errCacheClearing = fmt.Errorf("cache clearing")
@@ -160,18 +165,22 @@ func New(dir string, maxSizeGB float64, st *store.Store) (*Manager, error) {
 		maxSizeGB = 100
 	}
 	m := &Manager{
-		dir:     dir,
-		maxSize: int64(maxSizeGB * float64(1024*1024*1024)),
-		db:      db,
-		store:   st,
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		dir:          dir,
+		maxSize:      int64(maxSizeGB * float64(1024*1024*1024)),
+		db:           db,
+		store:        st,
+		digestIndex:  map[string]map[string]struct{}{},
+		deleteEpoch:  map[string]uint64{},
+		activeGuards: map[string]int{},
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	moved, skipped, missing := m.migrateObjectLayout()
 	pruned := m.pruneEmptyLegacyObjectDirs()
 	m.layoutMigrate = layoutMigrateStats{
 		moved: moved, skipped: skipped, missing: missing, pruned: pruned,
 	}
+	m.loadDigestIndex()
 	m.loadCounters()
 	go m.persistLoop()
 	return m, nil
@@ -456,9 +465,9 @@ func (m *Manager) Get(key string, platformHint ...string) (*Entry, bool) {
 		m.dirty = true
 		return nil, false
 	}
-	// TTL：index/metadata 按 CreatedAt 过期；package 制品（wheel/sdist）内容不可变，
-	// 不按 TTL 失效，仅靠容量淘汰。过期 index 不立即删除，留给 GetStale 条件续期。
-	if entry.Kind != "package" && entry.TTLSeconds > 0 && time.Since(entry.CreatedAt) > time.Duration(entry.TTLSeconds)*time.Second {
+	// TTL applies to configured packages and mutable Maven SNAPSHOTs as well as indexes.
+	// Expired entries remain on disk for conditional revalidation or replacement.
+	if ttl := effectiveEntryTTL(entry); ttl > 0 && time.Since(entry.CreatedAt) > time.Duration(ttl)*time.Second {
 		m.hit.noteMiss(HitPlatform(hint, key, &entry))
 		m.dirty = true
 		return nil, false
@@ -518,7 +527,7 @@ func (m *Manager) Open(key string, platformHint ...string) (*Entry, *os.File, bo
 		m.dirty = true
 		return nil, nil, false
 	}
-	if entry.Kind != "package" && entry.TTLSeconds > 0 && time.Since(entry.CreatedAt) > time.Duration(entry.TTLSeconds)*time.Second {
+	if ttl := effectiveEntryTTL(entry); ttl > 0 && time.Since(entry.CreatedAt) > time.Duration(ttl)*time.Second {
 		m.hit.noteMiss(HitPlatform(hint, key, &entry))
 		m.dirty = true
 		return nil, nil, false
@@ -555,6 +564,16 @@ func (m *Manager) Open(key string, platformHint ...string) (*Entry, *os.File, bo
 	return &cp, f, true
 }
 
+func effectiveEntryTTL(entry Entry) int {
+	ttl := entry.TTLSeconds
+	if entry.Kind == "package" && ClassifyPlatform(entry) == "maven" && strings.Contains(strings.ToUpper(entry.SourceURL), "-SNAPSHOT/") {
+		if ttl <= 0 || ttl > 300 {
+			return 300
+		}
+	}
+	return ttl
+}
+
 // GetStale 返回过期但物理文件仍存在的条目，不检查 TTL、不删除、不更新 LastAccess。
 // 用于 revalidation 场景：拿到旧 entry 的 UpstreamETag 向上游发条件请求。
 func (m *Manager) GetStale(key string) (*Entry, bool) {
@@ -579,6 +598,21 @@ func (m *Manager) GetStale(key string) (*Entry, bool) {
 		return nil, false
 	}
 	return &entry, true
+}
+
+// GetRaw returns metadata even when its file is missing; intended for cleanup.
+func (m *Manager) GetRaw(key string) (*Entry, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var entry Entry
+	err := m.db.View(func(tx *bbolt.Tx) error {
+		value := tx.Bucket(bucketMeta).Get([]byte(key))
+		if value == nil {
+			return fmt.Errorf("miss")
+		}
+		return json.Unmarshal(value, &entry)
+	})
+	return &entry, err == nil
 }
 
 // OpenStale 与 GetStale 同等语义（忽略 TTL），但在持锁下打开文件，降低 TOCTOU。
@@ -752,6 +786,10 @@ func (m *Manager) Put(key, srcPath, contentType string, ttlSeconds int, meta Met
 		_ = os.Remove(staging)
 		return nil, errCacheClearing
 	}
+	if meta.GuardDelete && m.deleteEpoch[key] != meta.DeleteEpoch {
+		_ = os.Remove(staging)
+		return nil, fmt.Errorf("cache entry was deleted during download")
+	}
 
 	_ = os.Remove(dst)
 	if err := os.Rename(staging, dst); err != nil {
@@ -848,6 +886,54 @@ func (m *Manager) Delete(key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.deleteLocked(key)
+}
+
+// DeleteRequested invalidates downloads that started before the explicit deletion.
+func (m *Manager) DeleteRequested(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeGuards[key] > 0 {
+		m.deleteEpoch[key]++
+	}
+	return m.deleteLocked(key)
+}
+
+func (m *Manager) BeginGuardedWrite(key string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeGuards[key]++
+	return m.deleteEpoch[key]
+}
+
+func (m *Manager) EndGuardedWrite(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeGuards[key]--
+	if m.activeGuards[key] <= 0 {
+		delete(m.activeGuards, key)
+		delete(m.deleteEpoch, key)
+	}
+}
+
+// DeleteIfCreatedAt prevents a stale verification report from deleting a replacement.
+func (m *Manager) DeleteIfCreatedAt(key string, createdAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var current Entry
+	err := m.db.View(func(tx *bbolt.Tx) error {
+		value := tx.Bucket(bucketMeta).Get([]byte(key))
+		if value == nil {
+			return nil
+		}
+		return json.Unmarshal(value, &current)
+	})
+	if err != nil || current.Key == "" || !current.CreatedAt.Equal(createdAt) {
+		return false, err
+	}
+	if m.activeGuards[key] > 0 {
+		m.deleteEpoch[key]++
+	}
+	return true, m.deleteLocked(key)
 }
 
 // Clear 清空缓存。abortInflight 在 clearing=true 之后、Wait 之前调用（用于取消已 Bind 的下载），
@@ -999,6 +1085,60 @@ func (m *Manager) List() []Entry {
 	return out
 }
 
+func (m *Manager) loadDigestIndex() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = m.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketMeta).ForEach(func(_, value []byte) error {
+			var entry Entry
+			if json.Unmarshal(value, &entry) == nil {
+				m.addDigestKeyLocked(entry.Digest, entry.Key)
+			}
+			return nil
+		})
+	})
+}
+
+func (m *Manager) addDigestKeyLocked(digest, key string) {
+	if len(digest) != 64 || key == "" {
+		return
+	}
+	digest = strings.ToLower(digest)
+	if m.digestIndex[digest] == nil {
+		m.digestIndex[digest] = map[string]struct{}{}
+	}
+	m.digestIndex[digest][key] = struct{}{}
+}
+
+func (m *Manager) removeDigestKeyLocked(digest, key string) {
+	digest = strings.ToLower(digest)
+	delete(m.digestIndex[digest], key)
+	if len(m.digestIndex[digest]) == 0 {
+		delete(m.digestIndex, digest)
+	}
+}
+
+// FindByDigest returns a small candidate set without sorting the whole cache.
+func (m *Manager) FindByDigest(digest string) []Entry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var entries []Entry
+	keys := m.digestIndex[strings.ToLower(digest)]
+	_ = m.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketMeta)
+		for key := range keys {
+			if value := b.Get([]byte(key)); value != nil {
+				var entry Entry
+				if json.Unmarshal(value, &entry) == nil {
+					entries = append(entries, entry)
+				}
+			}
+		}
+		return nil
+	})
+	return entries
+}
+
 // PurgeIncomplete 删除缺少 SourceURL 或 Kind 的旧缓存条目及其文件。
 func (m *Manager) PurgeIncomplete() (int, error) {
 	m.mu.Lock()
@@ -1134,14 +1274,25 @@ func chunkKey(url string, start, end int64) string {
 }
 
 func (m *Manager) putMetaLocked(entry *Entry) error {
-	return m.db.Update(func(tx *bbolt.Tx) error {
+	var old Entry
+	err := m.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketMeta)
+		if previous := b.Get([]byte(entry.Key)); previous != nil {
+			_ = json.Unmarshal(previous, &old)
+		}
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
 		return b.Put([]byte(entry.Key), data)
 	})
+	if err == nil {
+		if old.Digest != entry.Digest {
+			m.removeDigestKeyLocked(old.Digest, old.Key)
+		}
+		m.addDigestKeyLocked(entry.Digest, entry.Key)
+	}
+	return err
 }
 
 func (m *Manager) deleteLocked(key string) error {
@@ -1157,9 +1308,13 @@ func (m *Manager) deleteLocked(key string) error {
 	if entry.FilePath != "" {
 		_ = os.Remove(entry.FilePath)
 	}
-	return m.db.Update(func(tx *bbolt.Tx) error {
+	err := m.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(bucketMeta).Delete([]byte(key))
 	})
+	if err == nil {
+		m.removeDigestKeyLocked(entry.Digest, key)
+	}
+	return err
 }
 
 func (m *Manager) evictLocked(protectKeys ...string) error {

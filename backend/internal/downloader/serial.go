@@ -276,6 +276,8 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 		Kind:          opt.metaKind(),
 		Digest:        opt.ExpectedSHA256,
 		DigestTrusted: strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
+		DeleteEpoch:   opt.DeleteEpoch,
+		GuardDelete:   true,
 		RepoCommit:    repoCommit,
 	})
 	if err != nil {

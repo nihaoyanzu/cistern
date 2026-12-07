@@ -42,3 +42,22 @@ func TestCachedMatchesDigestSupportsSHA256AndSRI(t *testing.T) {
 		}
 	}
 }
+
+func TestCachedMatchesKnownDigestUsesStoredReference(t *testing.T) {
+	data := []byte("correct")
+	path := filepath.Join(t.TempDir(), "file.whl")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	entry := &cache.Entry{FilePath: path, Digest: hex.EncodeToString(sum[:])}
+	if !CachedMatchesKnownDigest(entry, "") {
+		t.Fatal("stored digest rejected")
+	}
+	if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if CachedMatchesKnownDigest(entry, "") {
+		t.Fatal("corruption accepted after URL hint expired")
+	}
+}

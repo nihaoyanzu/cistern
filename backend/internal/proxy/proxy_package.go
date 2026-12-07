@@ -70,7 +70,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 
 	if err := injectAuth(); err != nil {
 		if entry, f, ok := s.cache.Open(cacheKey, m.Platform); ok {
-			if expectedSHA != "" && !downloader.CachedMatchesDigest(entry, expectedSHA) {
+			if !downloader.CachedMatchesKnownDigest(entry, expectedSHA) {
 				f.Close()
 				_ = s.cache.Delete(cacheKey)
 			} else {
@@ -85,7 +85,10 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 	}
 
 	if entry, f, ok := s.cache.Open(cacheKey, m.Platform); ok {
-		if expectedSHA != "" && !downloader.CachedMatchesDigest(entry, expectedSHA) {
+		if m.Platform == "huggingface" && hfMutableFileURL(origURL) && !s.hfCachedRevisionCurrent(prepareCtx, w, entry, origURL, headers) {
+			f.Close()
+			_ = s.cache.Delete(cacheKey)
+		} else if !downloader.CachedMatchesKnownDigest(entry, expectedSHA) {
 			f.Close()
 			_ = s.cache.Delete(cacheKey)
 		} else if entry.Size <= 0 {
@@ -99,6 +102,11 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 			}
 			f.Close()
 		} else {
+			return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
+		}
+	}
+	if m.Platform == "pypi" && expectedSHA != "" {
+		if entry, f, ok := s.dl.OpenEquivalentPyPI(expectedSHA); ok {
 			return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
 		}
 	}
@@ -260,7 +268,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		Concurrency:    pypi.Download.Concurrency,
 		ChunkSize:      pypi.Download.ChunkSize,
 		MinSize:        pypi.Download.MinSize,
-		TTLSeconds:     cfg.Cache.PackageTTLSeconds,
+		TTLSeconds:     downloader.PackageTTL(m.Platform, origURL, cfg.Cache.PackageTTLSeconds),
 		Platform:       m.Platform,
 		Prefetch:       prefetch,
 		Boost:          fileBoost,
@@ -367,6 +375,52 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		strat = "parallel"
 	}
 	return label, strat, err
+}
+
+func hfMutableFileURL(rawURL string) bool {
+	for _, marker := range []string{"/resolve/", "/raw/"} {
+		_, tail, ok := strings.Cut(rawURL, marker)
+		if !ok {
+			continue
+		}
+		revision, _, hasFile := strings.Cut(tail, "/")
+		if !hasFile || revision == "" {
+			return false
+		}
+		if len(revision) != 40 {
+			return true
+		}
+		for _, ch := range revision {
+			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (s *Server) hfCachedRevisionCurrent(ctx context.Context, w http.ResponseWriter, entry *cache.Entry, rawURL string, headers http.Header) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	probeCtx, meta := downloader.WithHubFileMeta(probeCtx)
+	size, etag, err := s.dl.HeadWithETag(probeCtx, rawURL, headers)
+	if err != nil {
+		// Keep the offline cache usable when the Hub cannot be reached.
+		w.Header().Set("Warning", `110 - "Response is stale"`)
+		return true
+	}
+	return hfRevisionMatches(entry, size, etag, meta.GetRepoCommit())
+}
+
+func hfRevisionMatches(entry *cache.Entry, size int64, etag, commit string) bool {
+	if size != entry.Size {
+		return false
+	}
+	if commit != "" && entry.RepoCommit != "" {
+		return strings.EqualFold(commit, entry.RepoCommit)
+	}
+	return etag != "" && entry.UpstreamETag != "" && etag == entry.UpstreamETag
 }
 
 // writeTrack 记录是否已向客户端写过响应（头或体）。

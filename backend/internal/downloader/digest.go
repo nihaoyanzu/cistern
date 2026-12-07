@@ -12,13 +12,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // digests 记录完整 URL（及去 query）-> 摘要；值为 sha256 hex 或 SRI。
 var digests sync.Map
+var digestSeen sync.Map
+var digestCount atomic.Int64
+
+const maxRememberedDigests = 100000
 
 var (
 	digestPersistPath string
@@ -49,8 +55,9 @@ func loadDigestsFile() {
 		if k == "" || !validStoredDigest(v) {
 			continue
 		}
-		digests.Store(k, normalizeStoredDigest(v))
+		rememberDigestValue(k, normalizeStoredDigest(v))
 	}
+	pruneRememberedDigests()
 }
 
 func validStoredDigest(v string) bool {
@@ -104,6 +111,7 @@ func flushDigests() {
 	if !digestDirty || digestPersistPath == "" {
 		return
 	}
+	pruneRememberedDigests()
 	out := map[string]string{}
 	digests.Range(func(k, v any) bool {
 		ks, _ := k.(string)
@@ -121,8 +129,49 @@ func flushDigests() {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, digestPersistPath)
+	if err := os.Rename(tmp, digestPersistPath); err != nil {
+		return
+	}
 	digestDirty = false
+}
+
+func FlushDigests() { flushDigests() }
+
+func rememberDigestValue(key, value string) {
+	if _, loaded := digests.LoadOrStore(key, value); !loaded {
+		digestCount.Add(1)
+	} else {
+		digests.Store(key, value)
+	}
+	digestSeen.Store(key, time.Now().UnixNano())
+}
+
+func pruneRememberedDigests() {
+	if digestCount.Load() <= maxRememberedDigests {
+		return
+	}
+	type item struct {
+		key  string
+		seen int64
+	}
+	items := make([]item, 0, digestCount.Load())
+	digests.Range(func(k, _ any) bool {
+		key := k.(string)
+		seen, _ := digestSeen.Load(key)
+		at, _ := seen.(int64)
+		items = append(items, item{key, at})
+		return true
+	})
+	sort.Slice(items, func(i, j int) bool { return items[i].seen < items[j].seen })
+	for i := 0; i < len(items)-maxRememberedDigests; i++ {
+		if current, ok := digestSeen.Load(items[i].key); !ok || current.(int64) != items[i].seen {
+			continue
+		}
+		if _, loaded := digests.LoadAndDelete(items[i].key); loaded {
+			digestCount.Add(-1)
+		}
+		digestSeen.Delete(items[i].key)
+	}
 }
 
 func RememberDigest(rawURL, sha256hex string) {
@@ -153,13 +202,13 @@ func storeDigest(rawURL, value string) {
 	if clean == "" || value == "" {
 		return
 	}
-	digests.Store(clean, value)
+	rememberDigestValue(clean, value)
 	// 仅完整 URL（及去 query）建索引，避免 path.Base 跨包碰撞
 	if u, err := url.Parse(clean); err == nil {
 		u.RawQuery = ""
 		u.Fragment = ""
 		if s := u.String(); s != "" && s != clean {
-			digests.Store(s, value)
+			rememberDigestValue(s, value)
 		}
 	}
 	scheduleDigestSave()
@@ -168,12 +217,14 @@ func storeDigest(rawURL, value string) {
 func LookupDigest(rawURL string) string {
 	clean := stripFragment(rawURL)
 	if v, ok := digests.Load(clean); ok {
+		digestSeen.Store(clean, time.Now().UnixNano())
 		return v.(string)
 	}
 	if u, err := url.Parse(clean); err == nil {
 		u.RawQuery = ""
 		u.Fragment = ""
 		if v, ok := digests.Load(u.String()); ok {
+			digestSeen.Store(u.String(), time.Now().UnixNano())
 			return v.(string)
 		}
 	}

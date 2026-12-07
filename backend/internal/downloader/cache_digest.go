@@ -32,3 +32,11 @@ func CachedMatchesDigest(entry *cache.Entry, expected string) bool {
 		return false
 	}
 }
+
+// CachedMatchesKnownDigest keeps verifying a cached file after a URL digest hint expires.
+func CachedMatchesKnownDigest(entry *cache.Entry, expected string) bool {
+	if expected == "" && entry != nil {
+		expected = entry.Digest
+	}
+	return CachedMatchesDigest(entry, expected)
+}

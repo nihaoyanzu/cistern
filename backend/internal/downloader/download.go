@@ -18,6 +18,8 @@ import (
 
 func (e *Engine) download(ctx context.Context, opt Options) (*Result, error) {
 	opt.resolveExpectedDigest()
+	opt.DeleteEpoch = e.cache.BeginGuardedWrite(opt.CacheKey)
+	defer e.cache.EndGuardedWrite(opt.CacheKey)
 	ctx, _ = WithHubFileMeta(ctx)
 	if opt.Prefetch {
 		if err := e.cache.AllowPrefetchWrite(); err != nil {
@@ -437,6 +439,8 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 		Kind:          opt.metaKind(),
 		Digest:        opt.ExpectedSHA256,
 		DigestTrusted: strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
+		DeleteEpoch:   opt.DeleteEpoch,
+		GuardDelete:   true,
 		UpstreamETag:  opt.IdentityETag,
 		RepoCommit:    repoCommit,
 	})

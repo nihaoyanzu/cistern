@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -52,6 +53,7 @@ type Options struct {
 	OnAuthFail func(ctx context.Context, headers http.Header, challenge http.Header) error
 	// IdentityETag 首次探测到的上游 ETag（可选）；续传校验用
 	IdentityETag string
+	DeleteEpoch  uint64
 }
 
 type Result struct {
@@ -74,6 +76,12 @@ type Engine struct {
 	badDigestSources sync.Map                 // source URL + expected digest -> mirror returned wrong bytes
 	prefetchGate     func(taskID string) bool // 可选：P1>P2 等调度门闩
 	gov              *HostGovernor
+	proxyState       *atomic.Value
+}
+
+type outboundProxyState struct {
+	url    *url.URL
+	direct bool
 }
 
 type inflightMode int
@@ -93,8 +101,36 @@ type inflightWait struct {
 	size   int64
 }
 
+// CancelInFlight stops a download for a cache key before an administrator removes it.
+func (e *Engine) CancelInFlight(key string) {
+	if e == nil {
+		return
+	}
+	if current, ok := e.inflight.Load(key); ok {
+		if cancel := current.(*inflightWait).cancel; cancel != nil {
+			cancel()
+		}
+	}
+}
+
 func New(c *cache.Manager, lim *ratelimit.Registry, upstreamProxy string, log *zap.Logger, idleRatio func() float64, tr *traffic.Recorder) *Engine {
+	proxyState := &atomic.Value{}
+	initialProxy := outboundProxyState{}
+	if upstreamProxy != "" {
+		if parsed, err := url.Parse(upstreamProxy); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			initialProxy.url = parsed
+		}
+	}
+	proxyState.Store(initialProxy)
+	proxyForRequest := func(req *http.Request) (*url.URL, error) {
+		state := proxyState.Load().(outboundProxyState)
+		if state.url != nil || state.direct {
+			return state.url, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = proxyForRequest
 	// 包文件本身可能是 gzip（.tar.gz），禁止 Transport 按 Content-Encoding 自动解压
 	transport.DisableCompression = true
 	transport.TLSHandshakeTimeout = 30 * time.Second
@@ -104,14 +140,9 @@ func New(c *cache.Manager, lim *ratelimit.Registry, upstreamProxy string, log *z
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}).DialContext
-	if upstreamProxy != "" {
-		u, err := url.Parse(upstreamProxy)
-		if err == nil {
-			transport.Proxy = http.ProxyURL(u)
-		}
-	}
 	// HEAD 专用 transport：不复用连接，避免连接池中的卡死连接阻塞 HEAD 请求
 	headTransport := http.DefaultTransport.(*http.Transport).Clone()
+	headTransport.Proxy = proxyForRequest
 	headTransport.DisableKeepAlives = true
 	headTransport.DisableCompression = true
 	headTransport.TLSHandshakeTimeout = 10 * time.Second
@@ -120,12 +151,6 @@ func New(c *cache.Manager, lim *ratelimit.Registry, upstreamProxy string, log *z
 		Timeout:   10 * time.Second,
 		KeepAlive: 10 * time.Second,
 	}).DialContext
-	if upstreamProxy != "" {
-		u, err := url.Parse(upstreamProxy)
-		if err == nil {
-			headTransport.Proxy = http.ProxyURL(u)
-		}
-	}
 	return &Engine{
 		cache:    c,
 		limiters: lim,
@@ -138,10 +163,11 @@ func New(c *cache.Manager, lim *ratelimit.Registry, upstreamProxy string, log *z
 			Transport: wrapHubCapture(headTransport),
 			Timeout:   10 * time.Second,
 		},
-		log:       log,
-		idleRatio: idleRatio,
-		traffic:   tr,
-		gov:       newHostGovernor(),
+		log:        log,
+		idleRatio:  idleRatio,
+		traffic:    tr,
+		gov:        newHostGovernor(),
+		proxyState: proxyState,
 	}
 }
 
@@ -160,30 +186,21 @@ func (e *Engine) SetPrefetchGate(fn func(taskID string) bool) {
 
 // SetUpstreamProxy 热更新出站代理；空字符串表示直连（不走环境变量代理）。
 func (e *Engine) SetUpstreamProxy(proxyURL string) {
-	apply := func(tr *http.Transport) {
-		if tr == nil {
+	proxyURL = strings.TrimSpace(proxyURL)
+	state := outboundProxyState{direct: proxyURL == ""}
+	if proxyURL != "" {
+		parsed, err := url.Parse(proxyURL)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 			return
 		}
-		proxyURL = strings.TrimSpace(proxyURL)
-		if proxyURL == "" {
-			// Proxy=nil 会回退到 ProxyFromEnvironment；显式直连需返回 (nil, nil)
-			tr.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
-			tr.CloseIdleConnections()
-			return
-		}
-		u, err := url.Parse(proxyURL)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return
-		}
-		tr.Proxy = http.ProxyURL(u)
-		// 换代理后必须丢掉旧 keep-alive，否则会继续直连上游
-		tr.CloseIdleConnections()
+		state.url = parsed
 	}
+	e.proxyState.Store(state)
 	if t := unwrapHTTPTransport(e.client.Transport); t != nil {
-		apply(t)
+		t.CloseIdleConnections()
 	}
 	if t := unwrapHTTPTransport(e.headClient.Transport); t != nil {
-		apply(t)
+		t.CloseIdleConnections()
 	}
 }
 
@@ -229,7 +246,7 @@ func (e *Engine) GetOrDownload(ctx context.Context, opt Options) (*Result, error
 func (e *Engine) getOrDownload(ctx context.Context, opt Options, allowFollowerRetry bool) (*Result, error) {
 	opt.resolveExpectedDigest()
 	if entry, ok := e.cache.Get(opt.CacheKey, opt.Platform); ok {
-		if opt.ExpectedSHA256 != "" && !CachedMatchesDigest(entry, opt.ExpectedSHA256) {
+		if !CachedMatchesKnownDigest(entry, opt.ExpectedSHA256) {
 			_ = e.cache.Delete(opt.CacheKey)
 		} else {
 			// 预取命中也必须占任务槽，避免海量缓存命中同时 MarkRunning 冲破并发上限
@@ -248,6 +265,21 @@ func (e *Engine) getOrDownload(ctx context.Context, opt Options, allowFollowerRe
 	}
 	if opt.Platform == "huggingface" {
 		if entry, file, ok := e.OpenEquivalentHF(ctx, opt.metaSource(), opt.Headers); ok {
+			file.Close()
+			if opt.Prefetch {
+				pl := e.limiters.Get(opt.Platform)
+				if err := e.acquireTaskSlot(ctx, pl, opt); err != nil {
+					return nil, err
+				}
+				defer pl.ReleaseTask(opt.Boost)
+			}
+			notifyProgress(opt, entry.Size, entry.Size)
+			notifyHit(opt)
+			return &Result{Entry: entry, ContentType: entry.ContentType, Size: entry.Size, FromCache: true, Strategy: "cache"}, nil
+		}
+	}
+	if opt.Platform == "pypi" && len(opt.ExpectedSHA256) == 64 {
+		if entry, file, ok := e.OpenEquivalentPyPI(opt.ExpectedSHA256); ok {
 			file.Close()
 			if opt.Prefetch {
 				pl := e.limiters.Get(opt.Platform)

@@ -52,6 +52,8 @@ func interactiveStreamWall(opt Options) time.Duration {
 }
 
 func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWriter, opt Options) (*cache.Entry, string, int64, error) {
+	opt.DeleteEpoch = e.cache.BeginGuardedWrite(opt.CacheKey)
+	defer e.cache.EndGuardedWrite(opt.CacheKey)
 	// 交互传体绝对上限，防止 Timeout=0 僵尸连接
 	if !opt.Prefetch {
 		var cancel context.CancelFunc
@@ -352,6 +354,8 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 		Kind:          opt.metaKind(),
 		Digest:        digest,
 		DigestTrusted: digestTrusted,
+		DeleteEpoch:   opt.DeleteEpoch,
+		GuardDelete:   true,
 		RepoCommit:    repoCommit,
 	})
 	if err != nil {

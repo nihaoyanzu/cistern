@@ -44,7 +44,7 @@ func (p *PyPIPlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv, item s
 		depth int
 	}
 	queue := []node{{spec: item, depth: 0}}
-	seenPkg := map[string]struct{}{}
+	seenSpec := map[string]struct{}{}
 	var allURLs []string
 	urlSeen := map[string]struct{}{}
 
@@ -65,10 +65,12 @@ func (p *PyPIPlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv, item s
 			}
 			continue
 		}
-		if _, ok := seenPkg[name]; ok {
+		// Different constraints for the same package may select different versions.
+		specKey := strings.ToLower(strings.TrimSpace(req.Raw))
+		if _, ok := seenSpec[specKey]; ok {
 			continue
 		}
-		seenPkg[name] = struct{}{}
+		seenSpec[specKey] = struct{}{}
 
 		files, metaURL, err := resolvePackageFiles(env, req, pf)
 		if err != nil {

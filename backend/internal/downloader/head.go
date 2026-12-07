@@ -16,6 +16,12 @@ func (e *Engine) Head(ctx context.Context, rawURL string, headers http.Header) (
 	return e.head(ctx, Options{URL: rawURL, Headers: headers})
 }
 
+// HeadWithETag also returns the final response validator for mutable artifacts.
+func (e *Engine) HeadWithETag(ctx context.Context, rawURL string, headers http.Header) (int64, string, error) {
+	size, _, _, etag, err := e.headWithETag(ctx, Options{URL: rawURL, Headers: headers})
+	return size, etag, err
+}
+
 func (e *Engine) head(ctx context.Context, opt Options) (int64, string, string, error) {
 	size, ct, finalURL, _, err := e.headWithETag(ctx, opt)
 	return size, ct, finalURL, err

@@ -263,15 +263,40 @@ func (m *Manager) Bootstrap() Bootstrap {
 func (m *Manager) Get() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.cfg
+	return cloneConfig(m.cfg)
 }
 
 func (m *Manager) Update(fn func(*Config)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	fn(&m.cfg)
-	applyDefaults(&m.cfg)
-	return m.persistLocked()
+	next := cloneConfig(m.cfg)
+	fn(&next)
+	applyDefaults(&next)
+	if err := m.persistConfigLocked(next); err != nil {
+		return err
+	}
+	m.cfg = next
+	return nil
+}
+
+func cloneConfig(c Config) Config {
+	out := c
+	out.RateLimit.Windows = append([]RateLimitWindow(nil), c.RateLimit.Windows...)
+	out.Scheduler.Prefetch.ExtraWheelTags = append([]string(nil), c.Scheduler.Prefetch.ExtraWheelTags...)
+	out.Scheduler.Prefetch.TargetPython = append([]string(nil), c.Scheduler.Prefetch.TargetPython...)
+	out.Scheduler.Prefetch.TargetPlatforms = append([]string(nil), c.Scheduler.Prefetch.TargetPlatforms...)
+	if c.Platforms != nil {
+		out.Platforms = make(map[string]PlatformConfig, len(c.Platforms))
+		for key, p := range c.Platforms {
+			if p.RateLimit != nil {
+				rate := *p.RateLimit
+				rate.Windows = append([]RateLimitWindow(nil), rate.Windows...)
+				p.RateLimit = &rate
+			}
+			out.Platforms[key] = p
+		}
+	}
+	return out
 }
 
 func (m *Manager) ReplaceRateLimit(rl RateLimitConfig) error {
@@ -287,22 +312,26 @@ func (m *Manager) ReplaceScheduler(s SchedulerConfig) error {
 }
 
 func (m *Manager) persistLocked() error {
+	return m.persistConfigLocked(m.cfg)
+}
+
+func (m *Manager) persistConfigLocked(c Config) error {
 	// 持久化时去掉平台级 rate_limit，避免双源
-	platforms := make(map[string]PlatformConfig, len(m.cfg.Platforms))
-	for name, p := range m.cfg.Platforms {
+	platforms := make(map[string]PlatformConfig, len(c.Platforms))
+	for name, p := range c.Platforms {
 		p.RateLimit = nil
 		platforms[name] = p
 	}
 	rt := RuntimeSettings{
-		UpstreamProxy: m.cfg.Server.UpstreamProxy,
+		UpstreamProxy: c.Server.UpstreamProxy,
 		Cache: CacheConfig{
-			MaxSizeGB:         m.cfg.Cache.MaxSizeGB,
-			IndexTTLSeconds:   m.cfg.Cache.IndexTTLSeconds,
-			PackageTTLSeconds: m.cfg.Cache.PackageTTLSeconds,
-			ChunkTTLHours:     m.cfg.Cache.ChunkTTLHours,
+			MaxSizeGB:         c.Cache.MaxSizeGB,
+			IndexTTLSeconds:   c.Cache.IndexTTLSeconds,
+			PackageTTLSeconds: c.Cache.PackageTTLSeconds,
+			ChunkTTLHours:     c.Cache.ChunkTTLHours,
 		},
-		RateLimit: m.cfg.RateLimit,
-		Scheduler: m.cfg.Scheduler,
+		RateLimit: c.RateLimit,
+		Scheduler: c.Scheduler,
 		Platforms: platforms,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
