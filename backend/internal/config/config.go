@@ -609,6 +609,10 @@ func NormalizePlatform(id string, p PlatformConfig) PlatformConfig {
 	}
 	switch id {
 	case "pypi":
+		// 用户常直接粘贴 pip 的索引地址；内部统一使用镜像根地址，
+		// 避免路由和预取再拼 /simple 时形成 /simple/simple。
+		p.Upstream = trimPyPISimpleSuffix(p.Upstream)
+		p.FileUpstream = trimPyPISimpleSuffix(p.FileUpstream)
 		if strings.TrimSpace(p.MetadataUpstream) == "" {
 			p.MetadataUpstream = official.MetadataUpstream
 		}
@@ -624,6 +628,14 @@ func NormalizePlatform(id string, p PlatformConfig) PlatformConfig {
 	}
 	p.RateLimit = nil
 	return p
+}
+
+func trimPyPISimpleSuffix(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(base, "/simple") {
+		return strings.TrimSuffix(base, "/simple")
+	}
+	return base
 }
 
 func defaultTargetPlatform() string {
