@@ -219,6 +219,8 @@ data/
 
 On startup, legacy `objects/{ab}/{hash}` trees are **migrated** into `objects/{platform}/…` and empty shard dirs are pruned. Capacity limits remain **global** (`max_size_gb`), not per-platform quotas.
 
+System Settings → Cache can scan existing PyPI files for SHA-256 mismatches, missing files, and byte-identical duplicates. The scan only recommends cleanup; an administrator confirms deletion. Files without a trusted upstream digest are marked unverified. PyPI files are reused across mirrors only when the trusted SHA-256 matches. Mutable Hugging Face revisions are checked against the current commit when upstream is reachable, Maven SNAPSHOT artifacts have a short TTL, and pending prefetch work is restored after a normal restart.
+
 ---
 
 ## Quick start
