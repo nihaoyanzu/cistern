@@ -45,12 +45,12 @@ func MatchPyPI(path string, r Routes) *router.Match {
 		return nil
 	}
 	switch {
-	case strings.HasPrefix(path, "/simple"):
+	case path == "/simple" || strings.HasPrefix(path, "/simple/"):
 		return &router.Match{
 			Platform:       "pypi",
 			Strategy:       router.StrategyProxy,
 			UpstreamBase:   up,
-			TargetURL:      up + path,
+			TargetURL:      up + strings.TrimPrefix(path, "/simple"),
 			IsIndex:        true,
 			SmallFileBoost: true,
 		}

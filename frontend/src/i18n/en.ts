@@ -372,7 +372,7 @@ export default {
     fileUpstream: 'File Upstream',
     pypiUpstream: 'PyPI Upstream',
     pypiUpstreamHint:
-      'Enter a mirror root URL or an index URL ending in /simple; the suffix is handled automatically. Index and package files share this upstream. Leave empty for official https://pypi.org.',
+      'Enter an index URL usable with pip -i, such as https://pypi.tuna.tsinghua.edu.cn/simple or https://mirrors.aliyun.com/pypi/simple. The package file base is derived automatically.',
     metadataUpstream: 'Metadata Upstream',
     metadataHint:
       'Most mirrors lack PEP 658 metadata. Leave empty for official https://files.pythonhosted.org; confirm the target supports .metadata before changing.',

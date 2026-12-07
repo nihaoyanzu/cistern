@@ -94,10 +94,10 @@ func NormalizeName(name string) string {
 	return nameNorm.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
 }
 
-// SimpleIndexURL 拼出 simple 索引地址
+// SimpleIndexURL 在可直接给 pip 使用的 simple 索引地址后追加包名。
 func SimpleIndexURL(upstream, name string) string {
 	base := strings.TrimRight(strings.TrimSpace(upstream), "/")
-	return base + "/simple/" + NormalizeName(name) + "/"
+	return base + "/" + NormalizeName(name) + "/"
 }
 
 // ArtifactRef 索引中的发行文件链接（含可选摘要）

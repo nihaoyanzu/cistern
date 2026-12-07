@@ -254,7 +254,7 @@ System → Network
 
 Platforms → PyPI
   · Enabled: yes
-  · Index / file upstream → https://pypi.tuna.tsinghua.edu.cn (or your mirror)
+  · PyPI upstream → https://pypi.tuna.tsinghua.edu.cn/simple (or your mirror's pip index URL)
 ```
 
 > **Upstream proxy** = Cistern’s own path to the public internet.  

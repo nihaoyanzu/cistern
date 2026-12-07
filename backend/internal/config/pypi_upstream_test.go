@@ -3,13 +3,14 @@ package config
 import "testing"
 
 func TestDefaultPyPIUpstreamIsTsinghua(t *testing.T) {
-	const want = "https://pypi.tuna.tsinghua.edu.cn"
+	const index = "https://pypi.tuna.tsinghua.edu.cn/simple"
+	const files = "https://pypi.tuna.tsinghua.edu.cn"
 	for name, p := range map[string]PlatformConfig{
 		"initial runtime":  defaultRuntime().Platforms["pypi"],
 		"missing platform": defaultPlatformSeed("pypi"),
 	} {
-		if p.Upstream != want || p.FileUpstream != want {
-			t.Fatalf("%s uses index %q, files %q; want %q", name, p.Upstream, p.FileUpstream, want)
+		if p.Upstream != index || p.FileUpstream != files {
+			t.Fatalf("%s uses index %q, files %q; want %q and %q", name, p.Upstream, p.FileUpstream, index, files)
 		}
 	}
 }
@@ -21,9 +22,10 @@ func TestNormalizePlatformAcceptsPyPISimpleIndexURL(t *testing.T) {
 		"https://pypi.tuna.tsinghua.edu.cn/simple/",
 	} {
 		got := NormalizePlatform("pypi", PlatformConfig{Upstream: upstream})
-		const want = "https://pypi.tuna.tsinghua.edu.cn"
-		if got.Upstream != want || got.FileUpstream != want {
-			t.Fatalf("upstream %q normalized to index %q, files %q; want %q", upstream, got.Upstream, got.FileUpstream, want)
+		const index = "https://pypi.tuna.tsinghua.edu.cn/simple"
+		const files = "https://pypi.tuna.tsinghua.edu.cn"
+		if got.Upstream != index || got.FileUpstream != files {
+			t.Fatalf("upstream %q normalized to index %q, files %q; want %q and %q", upstream, got.Upstream, got.FileUpstream, index, files)
 		}
 	}
 
@@ -31,7 +33,15 @@ func TestNormalizePlatformAcceptsPyPISimpleIndexURL(t *testing.T) {
 		Upstream:     "https://mirrors.aliyun.com/pypi/simple/",
 		FileUpstream: "https://files.example.com/pypi",
 	})
-	if got.Upstream != "https://mirrors.aliyun.com/pypi" || got.FileUpstream != "https://files.example.com/pypi" {
+	if got.Upstream != "https://mirrors.aliyun.com/pypi/simple" || got.FileUpstream != "https://files.example.com/pypi" {
 		t.Fatalf("path-prefixed mirror normalized to index %q, files %q", got.Upstream, got.FileUpstream)
+	}
+
+	got = NormalizePlatform("pypi", PlatformConfig{
+		Upstream:     "https://mirrors.aliyun.com/pypi/simple/",
+		FileUpstream: "https://mirrors.aliyun.com/pypi/simple/",
+	})
+	if got.Upstream != "https://mirrors.aliyun.com/pypi/simple" || got.FileUpstream != "https://mirrors.aliyun.com/pypi" {
+		t.Fatalf("unified Aliyun URL normalized to index %q, files %q", got.Upstream, got.FileUpstream)
 	}
 }

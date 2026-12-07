@@ -357,7 +357,7 @@ func defaultRuntime() RuntimeSettings {
 		Platforms: map[string]PlatformConfig{
 			"pypi": {
 				Enabled:          true,
-				Upstream:         "https://pypi.tuna.tsinghua.edu.cn",
+				Upstream:         "https://pypi.tuna.tsinghua.edu.cn/simple",
 				FileUpstream:     "https://pypi.tuna.tsinghua.edu.cn",
 				MetadataUpstream: "https://files.pythonhosted.org",
 				Download: DownloadConfig{
@@ -521,7 +521,7 @@ func defaultPlatformSeed(id string) PlatformConfig {
 	switch id {
 	case "pypi":
 		return PlatformConfig{
-			Enabled: true, Upstream: "https://pypi.tuna.tsinghua.edu.cn", FileUpstream: "https://pypi.tuna.tsinghua.edu.cn",
+			Enabled: true, Upstream: "https://pypi.tuna.tsinghua.edu.cn/simple", FileUpstream: "https://pypi.tuna.tsinghua.edu.cn",
 			MetadataUpstream: "https://files.pythonhosted.org", Download: dl,
 		}
 	case "npm":
@@ -557,7 +557,7 @@ func officialPlatformSeed(id string) PlatformConfig {
 	switch id {
 	case "pypi":
 		return PlatformConfig{
-			Upstream: "https://pypi.org", FileUpstream: "https://pypi.org",
+			Upstream: "https://pypi.org/simple", FileUpstream: "https://pypi.org",
 			MetadataUpstream: "https://files.pythonhosted.org", Download: dl,
 		}
 	case "npm":
@@ -609,9 +609,9 @@ func NormalizePlatform(id string, p PlatformConfig) PlatformConfig {
 	}
 	switch id {
 	case "pypi":
-		// 用户常直接粘贴 pip 的索引地址；内部统一使用镜像根地址，
-		// 避免路由和预取再拼 /simple 时形成 /simple/simple。
-		p.Upstream = trimPyPISimpleSuffix(p.Upstream)
+		// 索引上游保留可直接给 pip -i 使用的 /simple 地址。
+		// 旧配置的镜像根地址自动补 /simple；文件下载仍使用镜像根地址。
+		p.Upstream = pyPIIndexURL(p.Upstream)
 		p.FileUpstream = trimPyPISimpleSuffix(p.FileUpstream)
 		if strings.TrimSpace(p.MetadataUpstream) == "" {
 			p.MetadataUpstream = official.MetadataUpstream
@@ -636,6 +636,14 @@ func trimPyPISimpleSuffix(raw string) string {
 		return strings.TrimSuffix(base, "/simple")
 	}
 	return base
+}
+
+func pyPIIndexURL(raw string) string {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(base, "/simple") {
+		return base
+	}
+	return base + "/simple"
 }
 
 func defaultTargetPlatform() string {

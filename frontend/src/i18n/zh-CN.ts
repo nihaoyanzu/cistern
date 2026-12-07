@@ -372,7 +372,7 @@ export default {
     indexUpstream: '索引上游',
     fileUpstream: '包文件上游',
     pypiUpstream: 'PyPI 上游',
-    pypiUpstreamHint: '可填镜像根地址或以 /simple 结尾的索引地址；系统会自动处理。索引与包文件共用此上游，留空则用官方 https://pypi.org。',
+    pypiUpstreamHint: '请填可直接用于 pip -i 的索引地址，如 https://pypi.tuna.tsinghua.edu.cn/simple 或 https://mirrors.aliyun.com/pypi/simple；包文件地址会自动推导。',
     metadataUpstream: '元数据上游',
     metadataHint:
       '多数镜像不提供 PEP 658 元数据。留空则用官方 https://files.pythonhosted.org；修改前请确认目标源支持 .metadata。',
