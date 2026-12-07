@@ -70,17 +70,25 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 
 	if err := injectAuth(); err != nil {
 		if entry, f, ok := s.cache.Open(cacheKey, m.Platform); ok {
-			if m.Platform == "huggingface" && strings.TrimSpace(entry.RepoCommit) == "" {
-				s.backfillHFRepoCommit(prepareCtx, entry, origURL, headers)
+			if expectedSHA != "" && !downloader.CachedMatchesDigest(entry, expectedSHA) {
+				f.Close()
+				_ = s.cache.Delete(cacheKey)
+			} else {
+				if m.Platform == "huggingface" && strings.TrimSpace(entry.RepoCommit) == "" {
+					s.backfillHFRepoCommit(prepareCtx, entry, origURL, headers)
+				}
+				return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
 			}
-			return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
 		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return "miss", "proxy", err
 	}
 
 	if entry, f, ok := s.cache.Open(cacheKey, m.Platform); ok {
-		if entry.Size <= 0 {
+		if expectedSHA != "" && !downloader.CachedMatchesDigest(entry, expectedSHA) {
+			f.Close()
+			_ = s.cache.Delete(cacheKey)
+		} else if entry.Size <= 0 {
 			f.Close()
 			_ = s.cache.Delete(cacheKey)
 		} else if m.Platform == "huggingface" && strings.TrimSpace(entry.RepoCommit) == "" {

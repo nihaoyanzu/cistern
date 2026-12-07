@@ -1,6 +1,8 @@
 package pypi
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
@@ -132,6 +134,36 @@ func ExtractArtifactRefs(body []byte, pageURL string) []ArtifactRef {
 	base, err := url.Parse(pageURL)
 	if err != nil {
 		base = nil
+	}
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '{' {
+		var index struct {
+			Files []struct {
+				URL    string            `json:"url"`
+				Hashes map[string]string `json:"hashes"`
+				Yanked json.RawMessage   `json:"yanked"`
+			} `json:"files"`
+		}
+		if json.Unmarshal(trimmed, &index) == nil {
+			out := make([]ArtifactRef, 0, len(index.Files))
+			for _, file := range index.Files {
+				if file.URL == "" {
+					continue
+				}
+				abs := file.URL
+				if base != nil {
+					if u, err := base.Parse(file.URL); err == nil {
+						abs = u.String()
+					}
+				}
+				_, fragmentSHA, clean := ParseLinkDigest(abs)
+				sha := file.Hashes["sha256"]
+				if sha == "" {
+					sha = fragmentSHA
+				}
+				out = append(out, ArtifactRef{URL: clean, SHA256: sha, Yanked: len(file.Yanked) > 0 && string(file.Yanked) != "false" && string(file.Yanked) != "null"})
+			}
+			return out
+		}
 	}
 	var out []ArtifactRef
 	// 匹配 <a ... href="..." ...> 粗粒度取整标签以便读 data-yanked

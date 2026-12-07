@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -216,10 +217,18 @@ func writeProxyHeaders(w http.ResponseWriter, respHeader http.Header, ct string,
 	}
 	w.WriteHeader(status)
 }
-func rememberIndexDigests(body []byte, pageURL string) {
+func rememberIndexDigests(body []byte, pageURL string, cfg config.Config) {
 	for _, ref := range pypihandler.ExtractArtifactRefs(body, pageURL) {
 		if ref.SHA256 != "" {
 			downloader.RememberDigest(ref.URL, ref.SHA256)
+			if source, err := url.Parse(ref.URL); err == nil {
+				if fileUpstream := strings.TrimRight(cfg.Platforms["pypi"].FileUpstream, "/"); fileUpstream != "" {
+					path := source.EscapedPath()
+					if i := strings.Index(path, "/packages/"); i >= 0 {
+						downloader.RememberDigest(fileUpstream+path[i:], ref.SHA256)
+					}
+				}
+			}
 		}
 	}
 	for u, integrity := range npmhandler.ExtractTarballDigests(body) {

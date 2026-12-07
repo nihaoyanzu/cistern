@@ -85,7 +85,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 					}); err != nil && s.log != nil {
 						s.log.Warn("index cache put failed", zap.String("key", cacheKey), zap.Error(err))
 					}
-					rememberIndexDigests(body, m.TargetURL)
+					rememberIndexDigests(body, m.TargetURL, cfg)
 					tr := plat.TransformIndex(body, ct, cfg, clientAccept, m.TargetURL)
 					w.Header().Set("Content-Length", strconv.Itoa(len(tr.Body)))
 					w.Header().Set("ETag", tr.ETag)
@@ -150,7 +150,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 			s.log.Warn("index cache put failed", zap.String("key", cacheKey), zap.Error(err))
 		}
 	}
-	rememberIndexDigests(body, m.TargetURL)
+	rememberIndexDigests(body, m.TargetURL, cfg)
 	result := plat.TransformIndex(body, ct, cfg, clientAccept, m.TargetURL)
 	if matchETag(r.Header.Get("If-None-Match"), result.ETag) {
 		w.Header().Set("ETag", result.ETag)
@@ -253,7 +253,7 @@ func (s *Server) serveRevalidated(w http.ResponseWriter, r *http.Request, result
 	data, _ := platform.MaybeGunzip(result.body)
 	accept := r.Header.Get("Accept")
 	ct := indexContentType(plat, result.contentType, accept, data)
-	rememberIndexDigests(data, result.entry.SourceURL)
+	rememberIndexDigests(data, result.entry.SourceURL, cfg)
 	tr := plat.TransformIndex(data, ct, cfg, accept, result.entry.SourceURL)
 	if matchETag(r.Header.Get("If-None-Match"), tr.ETag) {
 		w.Header().Set("ETag", tr.ETag)
@@ -290,7 +290,7 @@ func (s *Server) serveCachedIndex(w http.ResponseWriter, r *http.Request, entry 
 	data, _ = platform.MaybeGunzip(data)
 	accept := r.Header.Get("Accept")
 	ct := indexContentType(plat, entry.ContentType, accept, data)
-	rememberIndexDigests(data, entry.SourceURL)
+	rememberIndexDigests(data, entry.SourceURL, cfg)
 	tr := plat.TransformIndex(data, ct, cfg, accept, entry.SourceURL)
 	label := strings.ToLower(cacheLabel)
 	if label == "" {

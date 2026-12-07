@@ -227,18 +227,22 @@ func (e *Engine) GetOrDownload(ctx context.Context, opt Options) (*Result, error
 func (e *Engine) getOrDownload(ctx context.Context, opt Options, allowFollowerRetry bool) (*Result, error) {
 	opt.resolveExpectedDigest()
 	if entry, ok := e.cache.Get(opt.CacheKey, opt.Platform); ok {
-		// 预取命中也必须占任务槽，避免海量缓存命中同时 MarkRunning 冲破并发上限
-		var pl *ratelimit.PlatformLimiter
-		if opt.Prefetch {
-			pl = e.limiters.Get(opt.Platform)
-			if err := e.acquireTaskSlot(ctx, pl, opt); err != nil {
-				return nil, err
+		if opt.ExpectedSHA256 != "" && !CachedMatchesDigest(entry, opt.ExpectedSHA256) {
+			_ = e.cache.Delete(opt.CacheKey)
+		} else {
+			// 预取命中也必须占任务槽，避免海量缓存命中同时 MarkRunning 冲破并发上限
+			var pl *ratelimit.PlatformLimiter
+			if opt.Prefetch {
+				pl = e.limiters.Get(opt.Platform)
+				if err := e.acquireTaskSlot(ctx, pl, opt); err != nil {
+					return nil, err
+				}
+				defer pl.ReleaseTask(opt.Boost)
 			}
-			defer pl.ReleaseTask(opt.Boost)
+			notifyProgress(opt, entry.Size, entry.Size)
+			notifyAcquired(opt)
+			return &Result{Entry: entry, ContentType: entry.ContentType, Size: entry.Size, FromCache: true, Strategy: "cache"}, nil
 		}
-		notifyProgress(opt, entry.Size, entry.Size)
-		notifyAcquired(opt)
-		return &Result{Entry: entry, ContentType: entry.ContentType, Size: entry.Size, FromCache: true, Strategy: "cache"}, nil
 	}
 	if opt.Platform == "huggingface" {
 		if entry, file, ok := e.OpenEquivalentHF(ctx, opt.metaSource(), opt.Headers); ok {
