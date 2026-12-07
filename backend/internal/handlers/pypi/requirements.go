@@ -236,8 +236,22 @@ func isTOMLTableHeaderAt(text string, i int) bool {
 	if !ok {
 		return false
 	}
-	rest := strings.TrimSpace(text[closeIdx+1:])
-	return rest == "" || rest[0] == '\n' || rest[0] == '\r' || rest[0] == '#'
+	rest := text[closeIdx+1:]
+	if strings.TrimSpace(rest) == "" {
+		return true
+	}
+	switch rest[0] {
+	case '\n', '\r':
+		return true
+	case ' ', '\t':
+		line := rest
+		if k := strings.IndexAny(line, "\r\n"); k >= 0 {
+			line = line[:k]
+		}
+		line = strings.TrimSpace(line)
+		return line == "" || strings.HasPrefix(line, "#")
+	}
+	return false
 }
 
 func findTOMLSectionBodies(text string, nameRe *regexp.Regexp) []string {
@@ -262,6 +276,9 @@ func findTOMLSectionBodies(text string, nameRe *regexp.Regexp) []string {
 }
 
 func scanTOMLBracket(text string, openIdx int) (int, bool) {
+	if openIdx < 0 || openIdx >= len(text) {
+		return 0, false
+	}
 	depth := 0
 	inSingle, inDouble := false, false
 	for i := openIdx; i < len(text); i++ {

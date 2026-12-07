@@ -13,14 +13,6 @@ import (
 	"github.com/nihaoyanzu/cistern/internal/config"
 )
 
-var hrefAttrRe = regexp.MustCompile(`(?i)(href=["'])([^"']+)(["'])`)
-
-// wheelLinkRe 匹配包含 .whl 链接的 <a> 标签，用于注入 PEP 658 data-dist-info-metadata。
-var wheelLinkRe = regexp.MustCompile(`(?i)(<a\s[^>]*href=["'][^"']+\.whl(?:#[^"']*)?["'][^>]*)(\s*>)`)
-
-// requiresPythonAttrRe 用于把上游 HTML 实体（&gt;=）还原，避免 uv 解析 requires-python 失败。
-var requiresPythonAttrRe = regexp.MustCompile(`(?i)(data-requires-python=["'])([^"']*)(["'])`)
-
 // PublicBaseURL 对外访问根（请求期内由代理按访问 Host 填入 PublicHost）。
 func PublicBaseURL(cfg config.Config) string {
 	h := strings.TrimSpace(cfg.Server.PublicHost)
@@ -63,55 +55,13 @@ func RewriteURLs(body []byte, contentType string, cfg config.Config) []byte {
 		return body
 	}
 
-	out := hrefAttrRe.ReplaceAllFunc(body, func(m []byte) []byte {
-		sub := hrefAttrRe.FindSubmatch(m)
-		if len(sub) < 4 {
-			return m
-		}
-		raw := string(sub[2])
-		rewritten := rewriteOneURL(raw, hosts, proxyBase, prefixes)
-		var b bytes.Buffer
-		b.Write(sub[1])
-		b.WriteString(rewritten)
-		b.Write(sub[3])
-		return b.Bytes()
-	})
+	out := rewriteHrefAttrs(body, hosts, proxyBase, prefixes)
 	// PEP 658: 为 .whl 链接注入 data-dist-info-metadata="true"，
 	// 让 pip 只下载 metadata（几KB）而不是整个 wheel 来解析依赖。
 	// 跳过上游已包含 data-dist-info-metadata 或 data-core-metadata 的标签。
-	out = wheelLinkRe.ReplaceAllFunc(out, func(m []byte) []byte {
-		lower := bytes.ToLower(m)
-		if bytes.Contains(lower, []byte("data-dist-info-metadata")) ||
-			bytes.Contains(lower, []byte("data-core-metadata")) {
-			return m
-		}
-		sub := wheelLinkRe.FindSubmatch(m)
-		if len(sub) < 3 {
-			return m
-		}
-		var b bytes.Buffer
-		b.Write(sub[1])
-		b.WriteString(` data-dist-info-metadata="true"`)
-		b.Write(sub[2])
-		return b.Bytes()
-	})
+	out = injectWheelMetadata(out)
 	// 上游 simple 常把 >= 写成 &gt;=；uv 按字面解析会跳过全部版本。
-	out = requiresPythonAttrRe.ReplaceAllFunc(out, func(m []byte) []byte {
-		sub := requiresPythonAttrRe.FindSubmatch(m)
-		if len(sub) < 4 {
-			return m
-		}
-		raw := string(sub[2])
-		unescaped := html.UnescapeString(raw)
-		if unescaped == raw {
-			return m
-		}
-		var b bytes.Buffer
-		b.Write(sub[1])
-		b.WriteString(unescaped)
-		b.Write(sub[3])
-		return b.Bytes()
-	})
+	out = unescapeRequiresPythonAttrs(out)
 	return EnsureHTML5Document(out)
 }
 
