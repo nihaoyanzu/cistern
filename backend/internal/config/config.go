@@ -357,8 +357,8 @@ func defaultRuntime() RuntimeSettings {
 		Platforms: map[string]PlatformConfig{
 			"pypi": {
 				Enabled:          true,
-				Upstream:         "https://mirrors.aliyun.com/pypi",
-				FileUpstream:     "https://mirrors.aliyun.com/pypi",
+				Upstream:         "https://pypi.tuna.tsinghua.edu.cn",
+				FileUpstream:     "https://pypi.tuna.tsinghua.edu.cn",
 				MetadataUpstream: "https://files.pythonhosted.org",
 				Download: DownloadConfig{
 					Concurrency: 16, ChunkSize: 5 * 1024 * 1024, MinSize: 100 * 1024,
@@ -521,7 +521,7 @@ func defaultPlatformSeed(id string) PlatformConfig {
 	switch id {
 	case "pypi":
 		return PlatformConfig{
-			Enabled: true, Upstream: "https://mirrors.aliyun.com/pypi", FileUpstream: "https://mirrors.aliyun.com/pypi",
+			Enabled: true, Upstream: "https://pypi.tuna.tsinghua.edu.cn", FileUpstream: "https://pypi.tuna.tsinghua.edu.cn",
 			MetadataUpstream: "https://files.pythonhosted.org", Download: dl,
 		}
 	case "npm":

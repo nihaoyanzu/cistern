@@ -2,6 +2,18 @@ package config
 
 import "testing"
 
+func TestDefaultPyPIUpstreamIsTsinghua(t *testing.T) {
+	const want = "https://pypi.tuna.tsinghua.edu.cn"
+	for name, p := range map[string]PlatformConfig{
+		"initial runtime":  defaultRuntime().Platforms["pypi"],
+		"missing platform": defaultPlatformSeed("pypi"),
+	} {
+		if p.Upstream != want || p.FileUpstream != want {
+			t.Fatalf("%s uses index %q, files %q; want %q", name, p.Upstream, p.FileUpstream, want)
+		}
+	}
+}
+
 func TestNormalizePlatformAcceptsPyPISimpleIndexURL(t *testing.T) {
 	for _, upstream := range []string{
 		"https://pypi.tuna.tsinghua.edu.cn",

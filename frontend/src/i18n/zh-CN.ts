@@ -5,6 +5,7 @@ export default {
     cancel: '取消',
     confirm: '确认',
     delete: '删除',
+    download: '下载',
     submit: '提交',
     clear: '清空',
     close: '关闭',

@@ -5,6 +5,7 @@ export default {
     cancel: 'Cancel',
     confirm: 'Confirm',
     delete: 'Delete',
+    download: 'Download',
     submit: 'Submit',
     clear: 'Clear',
     close: 'Close',

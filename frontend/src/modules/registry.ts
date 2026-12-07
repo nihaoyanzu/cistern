@@ -79,8 +79,8 @@ export const MODULES: ModuleDescriptor[] = [
       prefetchLabelKey: 'nav.prefetch',
     },
     defaults: {
-      upstream: 'https://mirrors.aliyun.com/pypi',
-      file_upstream: 'https://mirrors.aliyun.com/pypi',
+      upstream: 'https://pypi.tuna.tsinghua.edu.cn',
+      file_upstream: 'https://pypi.tuna.tsinghua.edu.cn',
       metadata_upstream: '',
     },
     fields: {
