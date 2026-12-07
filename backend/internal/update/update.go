@@ -94,6 +94,10 @@ type Checker struct {
 	BeforeApply func() error
 	// AfterRestartFailure restores in-memory work when replacement or re-exec fails.
 	AfterRestartFailure func()
+
+	// apiBase 仅用于测试注入（默认 GitHub API）；替换成 httptest URL 后可离线验证
+	// 版本检测的成功/失败/缓存路径。
+	apiBase string
 }
 
 func New(cfg *config.Manager, log *zap.Logger) *Checker {
@@ -269,7 +273,11 @@ type ghAsset struct {
 }
 
 func (c *Checker) fetchLatest(ctx context.Context) (*ghRelease, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", githubOwner, githubRepo)
+	base := strings.TrimRight(strings.TrimSpace(c.apiBase), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	url := fmt.Sprintf("%s/repos/%s/%s/releases/latest", base, githubOwner, githubRepo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
