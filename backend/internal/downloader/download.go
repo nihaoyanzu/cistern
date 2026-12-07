@@ -68,6 +68,7 @@ func (e *Engine) wipePartial(opt Options) {
 }
 
 func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter, opt Options, lease *prefetchLease, afterWipe bool) (*Result, error) {
+	chunkIdentity := opt.metaSource()
 	size := int64(-1)
 	ct := opt.ContentType
 	if opt.HasKnownSize && !afterWipe {
@@ -84,6 +85,13 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 				hs, hct, finalURL, etag, err = e.headWithETag(ctx, opt)
 			}
 			if err != nil {
+				var upstreamFailure *FailError
+				if errors.As(err, &upstreamFailure) && upstreamFailure.Status != 0 && upstreamFailure.Status != http.StatusMethodNotAllowed && upstreamFailure.Status != http.StatusNotImplemented {
+					return nil, err
+				}
+				if ClassOf(err) == ClassCancel {
+					return nil, err
+				}
 				return e.downloadSerial(ctx, pl, opt, lease, ct, "serial")
 			}
 			_ = etag
@@ -150,9 +158,14 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	doneSet := map[[2]int64]bool{}
 	var already int64
 	if resume {
-		for _, r := range e.cache.GetChunks(opt.URL, size, opt.ChunkTTLHours) {
-			doneSet[r] = true
-			already += r[1] - r[0] + 1
+		for _, r := range e.cache.GetChunks(chunkIdentity, size, opt.IdentityETag, opt.ChunkTTLHours) {
+			for _, ch := range chunks {
+				if r == [2]int64{ch.start, ch.end} {
+					doneSet[r] = true
+					already += r[1] - r[0] + 1
+					break
+				}
+			}
 		}
 	}
 	var downloaded atomic.Int64
@@ -280,7 +293,7 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 				onBytes(n)
 			})
 			if err == nil {
-				_ = e.cache.MarkChunks(opt.URL, size, [][2]int64{{ch.start, ch.end}})
+				_ = e.cache.MarkChunks(chunkIdentity, size, opt.IdentityETag, [][2]int64{{ch.start, ch.end}})
 				e.gov.ObserveSuccess(host)
 				return
 			}
@@ -414,7 +427,7 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	if err != nil {
 		return nil, err
 	}
-	_ = e.cache.ClearChunks(opt.URL)
+	_ = e.cache.ClearChunks(chunkIdentity)
 	_ = os.Remove(tmp)
 	return &Result{Entry: entry, ContentType: ct, Size: size, FromCache: false, Strategy: "parallel"}, nil
 }

@@ -6,6 +6,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
+import HFFilePicker from '@/components/HFFilePicker.vue'
 import TableHeaderFilter, { type TableFilterOption } from '@/components/TableHeaderFilter.vue'
 import { api } from '@/api/client'
 import { usePagination } from '@/composables/usePagination'
@@ -22,6 +23,8 @@ const loading = ref(false)
 const detailLoading = ref(false)
 const q = ref('')
 const showDeleteModal = ref(false)
+const showHFPicker = ref(false)
+const hfRepo = ref('')
 const pendingDeleteKey = ref('')
 const packages = ref<PackageSummary[]>([])
 const matchTotal = ref(0)
@@ -287,6 +290,11 @@ function prefetchSpec(name: string, version: string): string {
 async function requestPrefetch(version: string) {
   if (!selected.value || !version || !canPrefetchVersion.value) return
   const spec = prefetchSpec(selected.value, version)
+  if (moduleId.value === 'huggingface') {
+    hfRepo.value = spec
+    showHFPicker.value = true
+    return
+  }
   try {
     await api.prefetch([spec], undefined, moduleId.value)
     toast.ok(t('packages.submittedPrefetch', { name: spec }))
@@ -389,6 +397,12 @@ onUnmounted(() => {
           <h2 class="ui-section-title !mb-0 truncate" :title="selected || undefined">
             {{ selected || t('packages.detail') }}
           </h2>
+          <button
+            v-if="moduleId === 'huggingface' && selected"
+            type="button"
+            class="ui-btn !px-2 !py-1 text-xs"
+            @click="hfRepo = selected; showHFPicker = true"
+          >{{ t('common.download') }}</button>
           <label v-if="!isLocalMode" class="flex items-center gap-2 text-xs text-muted">
             <input v-model="showUpstream" type="checkbox" class="accent-accent" />
             {{ t('packages.upstreamVersions') }}
@@ -470,6 +484,7 @@ onUnmounted(() => {
                     <td class="whitespace-nowrap font-mono text-xs">{{ fmtBytes(f.size || 0) }}</td>
                     <td class="whitespace-nowrap text-xs text-muted">{{ fmtTime(f.last_access) }}</td>
                     <td>
+                      <button class="ui-btn !px-2 !py-1 text-xs mr-1" @click="api.downloadCached(f.key, f.filename).catch(e => toast.err(e.message))">{{ t('common.download') }}</button>
                       <button class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestRemoveEntry(f.key)">
                         {{ t('common.delete') }}
                       </button>
@@ -491,6 +506,8 @@ onUnmounted(() => {
         </div>
       </section>
     </div>
+
+    <HFFilePicker :visible="showHFPicker" :repo="hfRepo" @close="showHFPicker = false" @submitted="n => toast.ok(t('prefetch.submitted', { n }))" />
 
     <ModalDialog
       v-model:visible="showDeleteModal"

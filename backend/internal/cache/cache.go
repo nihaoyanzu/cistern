@@ -1058,19 +1058,20 @@ func (m *Manager) PurgeTempFiles() (int, error) {
 type ChunkMark struct {
 	URL       string    `json:"url"`
 	TotalSize int64     `json:"total_size"`
+	ETag      string    `json:"etag,omitempty"`
 	Start     int64     `json:"start"`
 	End       int64     `json:"end"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func (m *Manager) MarkChunks(url string, totalSize int64, ranges [][2]int64) error {
+func (m *Manager) MarkChunks(url string, totalSize int64, etag string, ranges [][2]int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketChunks)
 		for _, r := range ranges {
 			mark := ChunkMark{
-				URL: url, TotalSize: totalSize, Start: r[0], End: r[1], UpdatedAt: time.Now(),
+				URL: url, TotalSize: totalSize, ETag: etag, Start: r[0], End: r[1], UpdatedAt: time.Now(),
 			}
 			key := chunkKey(url, r[0], r[1])
 			data, _ := json.Marshal(mark)
@@ -1082,7 +1083,7 @@ func (m *Manager) MarkChunks(url string, totalSize int64, ranges [][2]int64) err
 	})
 }
 
-func (m *Manager) GetChunks(url string, totalSize int64, ttlHours int) [][2]int64 {
+func (m *Manager) GetChunks(url string, totalSize int64, etag string, ttlHours int) [][2]int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out [][2]int64
@@ -1094,7 +1095,7 @@ func (m *Manager) GetChunks(url string, totalSize int64, ttlHours int) [][2]int6
 			if json.Unmarshal(v, &mark) != nil {
 				return nil
 			}
-			if mark.URL != url || mark.TotalSize != totalSize {
+			if etag == "" || mark.ETag != etag || mark.URL != url || mark.TotalSize != totalSize {
 				return nil
 			}
 			if mark.UpdatedAt.Before(cutoff) {

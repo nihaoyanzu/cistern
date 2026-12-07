@@ -192,6 +192,7 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 			}
 		} else if opt.IdentityETag != "" {
 			if got := resp.Header.Get("ETag"); got != "" && got != opt.IdentityETag {
+				e.logETagMismatch(opt, resp, "stream", opt.IdentityETag, got, written)
 				_ = resp.Body.Close()
 				return nil, ct, written, &FailError{Code: CodeContentChanged, Msg: "etag changed", Class: ClassContentChanged, Cause: errContentChanged}
 			}

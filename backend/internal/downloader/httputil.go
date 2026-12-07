@@ -111,3 +111,22 @@ func (e *Engine) doGET(ctx context.Context, method, rawURL string, headers http.
 	}
 	return nil, last
 }
+
+func (e *Engine) logETagMismatch(opt Options, resp *http.Response, stage, expected, actual string, offset int64) {
+	if e.log == nil {
+		return
+	}
+	var responseHost string
+	if resp.Request != nil && resp.Request.URL != nil {
+		responseHost = resp.Request.URL.Hostname()
+	}
+	e.log.Warn("upstream etag mismatch",
+		zap.String("platform", opt.Platform),
+		zap.String("stage", stage),
+		zap.String("response_host", responseHost),
+		zap.Int("status", resp.StatusCode),
+		zap.Int64("offset", offset),
+		zap.String("expected_etag", expected),
+		zap.String("actual_etag", actual),
+	)
+}

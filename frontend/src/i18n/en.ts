@@ -251,9 +251,9 @@ export default {
     hintGoproxy: 'Paste a full go.mod or go.sum (only explicit versions in the file are expanded)',
     placeholderGoproxy: 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgolang.org/x/sync v0.8.0\n)',
     hintHuggingFace:
-      "One Hub repo per line: owner/repo; prefix datasets/ for datasets; use {'@'}rev for revision. Expands all files via the repo tree.",
+      "One Hub repo per line. Use :file-path or :quantization-directory to select files, and {'@'}rev for a revision. A single repo opens the file picker.",
     placeholderHuggingFace:
-      "openai/clip-vit-base-patch32\ngoogle-bert/bert-base-uncased{'@'}main\ndatasets/squad\n# or https://huggingface.co/gpt2",
+      "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\ngoogle-bert/bert-base-uncased{'@'}main\ndatasets/squad",
     hintMaven:
       'Paste pom.xml (resolves parent/BOM versions), build.gradle, libs.versions.toml, or GAV lines; gradle.properties only if values are group:artifact:version',
     placeholderMaven:

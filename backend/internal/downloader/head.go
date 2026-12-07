@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,10 @@ func (e *Engine) headWithETag(ctx context.Context, opt Options) (int64, string, 
 	// 无 Content-Length：用 Range bytes=0-0 从 Content-Range 解析 total（containerd 依赖真实 size）
 	size, rangeCT, rangeURL, rangeETag, rangeErr := e.headSizeViaRangeETag(ctx, opt)
 	if rangeErr != nil {
+		var upstreamFailure *FailError
+		if errors.As(rangeErr, &upstreamFailure) && upstreamFailure.Status != 0 {
+			return 0, "", "", "", rangeErr
+		}
 		if cl == 0 {
 			return 0, "", "", "", fmt.Errorf("HEAD %s: content size of zero", opt.URL)
 		}

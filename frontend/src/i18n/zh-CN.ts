@@ -253,9 +253,9 @@ export default {
     hintGoproxy: '粘贴整份 go.mod 或 go.sum（仅展开文件中的显式版本）',
     placeholderGoproxy: 'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgolang.org/x/sync v0.8.0\n)',
     hintHuggingFace:
-      "每行一个 Hub 仓库：owner/repo；数据集加 datasets/ 前缀；修订用 {'@'}rev。将按 tree 展开仓库内全部文件。",
+      "每行一个 Hub 仓库：owner/repo；用 :文件路径或 :量化目录指定文件，修订用 {'@'}rev。单行可打开文件选择弹窗。",
     placeholderHuggingFace:
-      "openai/clip-vit-base-patch32\ngoogle-bert/bert-base-uncased{'@'}main\ndatasets/squad\n# 或 https://huggingface.co/gpt2",
+      "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\ngoogle-bert/bert-base-uncased{'@'}main\ndatasets/squad",
     hintMaven:
       '粘贴 pom.xml（支持 parent/BOM 补版本）、build.gradle、libs.versions.toml、多行 GAV；gradle.properties 仅当值为 group:artifact:version',
     placeholderMaven:

@@ -120,6 +120,7 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 	}
 	if opt.IdentityETag != "" {
 		if got := resp.Header.Get("ETag"); got != "" && got != opt.IdentityETag {
+			e.logETagMismatch(opt, resp, "serial", opt.IdentityETag, got, have)
 			return nil, &FailError{Code: CodeContentChanged, Msg: "etag changed", Class: ClassContentChanged, Cause: errContentChanged}
 		}
 	}

@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '@/components/PageHeader.vue'
+import HFFilePicker from '@/components/HFFilePicker.vue'
 import QueueClearMenu from '@/components/QueueClearMenu.vue'
 import TaskTable from '@/components/TaskTable.vue'
 import type { TableFilterOption } from '@/components/TableHeaderFilter.vue'
@@ -19,6 +20,8 @@ const queueStore = useQueueStore()
 
 const text = ref('')
 const submitting = ref(false)
+const showHFPicker = ref(false)
+const hfRepo = ref('')
 const lastSkipped = ref<string[]>([])
 
 const moduleId = computed(() => {
@@ -101,6 +104,11 @@ async function submit() {
     toast.err(t('prefetch.emptyInput'))
     return
   }
+  if (moduleId.value === 'huggingface' && !content.includes('\n') && !content.includes('/resolve/')) {
+    hfRepo.value = content
+    showHFPicker.value = true
+    return
+  }
   submitting.value = true
   lastSkipped.value = []
   try {
@@ -181,6 +189,8 @@ onUnmounted(() => queueStore.stopPolling())
         </p>
       </form>
     </section>
+
+    <HFFilePicker :visible="showHFPicker" :repo="hfRepo" @close="showHFPicker = false" @submitted="n => { toast.ok(t('prefetch.submitted', { n })); text = ''; queueStore.load(true) }" />
 
     <section class="ui-panel overflow-hidden">
       <TaskTable

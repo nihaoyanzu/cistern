@@ -16,7 +16,7 @@ func LookLikeHFRepoList(text string) bool {
 		if line == "" {
 			continue
 		}
-		if _, parsed := ParseRepoRef(line); parsed {
+		if _, _, parsed := SplitRepoFileSelector(line); parsed {
 			ok++
 		}
 	}
@@ -31,13 +31,16 @@ func ParseRepoList(text string) (items []string, skipped []string) {
 		if line == "" {
 			continue
 		}
-		if ref, ok := ParseRepoRef(line); ok {
+		if ref, selector, ok := SplitRepoFileSelector(line); ok {
 			item := ref.ID
 			if ref.RepoType == "datasets" {
 				item = "datasets/" + ref.ID
 			}
 			if ref.Revision != "" && ref.Revision != "main" {
 				item = item + "@" + ref.Revision
+			}
+			if selector != "" {
+				item += ":" + selector
 			}
 			items = append(items, item)
 			continue

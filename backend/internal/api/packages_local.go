@@ -316,6 +316,9 @@ func (s *Server) getLocalPlatformPackage(platform, name string) map[string]any {
 			if platform == "docker" && ver != "" {
 				versionSet[ver] = struct{}{}
 			}
+			if platform == "huggingface" {
+				continue
+			}
 		} else {
 			packageCount++
 			if ver != "" && !(platform == "docker" && (typ == "blob" || strings.HasPrefix(ver, "sha256:"))) {
@@ -376,6 +379,16 @@ func localNameEqual(platform, a, b string) bool {
 
 // finalizeLocalVersions Docker：有 tag 时不把 digest 当版本（同内容常被 tag+digest 各缓存一份）；仅 digest 拉取时才保留。
 func finalizeLocalVersions(platform string, vers []string) []string {
+	if platform == "huggingface" {
+		out := make([]string, 0, len(vers))
+		for _, version := range vers {
+			if !isHFCommit(version) {
+				out = append(out, version)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
 	if platform != "docker" {
 		sort.Strings(vers)
 		return vers
@@ -395,4 +408,16 @@ func finalizeLocalVersions(platform string, vers []string) []string {
 	}
 	sort.Strings(digests)
 	return digests
+}
+
+func isHFCommit(version string) bool {
+	if len(version) != 40 {
+		return false
+	}
+	for _, char := range version {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') && (char < 'A' || char > 'F') {
+			return false
+		}
+	}
+	return true
 }

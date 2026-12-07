@@ -146,6 +146,17 @@ export const api = {
   },
   deletePackageEntry: (key: string) =>
     request<void>(`/api/v1/packages/entry?key=${encodeURIComponent(key)}`, { method: 'DELETE' }),
+  getHFFiles: (repo: string, cursor?: string) => {
+    const query = new URLSearchParams({ repo })
+    if (cursor) query.set('cursor', cursor)
+    return request<{ files: { path: string; size: number; url: string }[]; next_cursor: string }>(`/api/v1/hf/files?${query}`)
+  },
+  downloadCached: async (key: string, _filename: string) => {
+    const { url } = await request<{ url: string }>(`/api/v1/packages/entry/download?key=${encodeURIComponent(key)}`)
+    const link = document.createElement('a')
+    link.href = url
+    link.click()
+  },
   prefetch: (urls: string[], text?: string, platform?: string) =>
     request<PrefetchResponse>('/api/v1/prefetch', {
       method: 'POST',

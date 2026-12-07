@@ -13,6 +13,34 @@ type RepoRef struct {
 	Revision string // 默认 main
 }
 
+// SplitRepoFileSelector accepts owner/repo[:path] and owner/repo@revision[:path].
+// A directory selector includes all files below that directory.
+func SplitRepoFileSelector(raw string) (RepoRef, string, bool) {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return RepoRef{}, "", false
+		}
+		raw = u.Path
+	}
+	repo, selector, hasSelector := strings.Cut(raw, ":")
+	ref, ok := ParseRepoRef(repo)
+	if !ok || (hasSelector && (selector == "" || strings.HasPrefix(selector, "/") || strings.Contains(selector, ".."))) {
+		return RepoRef{}, "", false
+	}
+	return ref, selector, true
+}
+
+func MatchesFileSelector(path, selector string) bool {
+	if selector == "" {
+		return true
+	}
+	selector = strings.TrimSuffix(selector, "/")
+	return path == selector || strings.HasPrefix(path, selector+"/") ||
+		(!strings.Contains(selector, "/") && strings.EqualFold(path[strings.LastIndex(path, "/")+1:], selector))
+}
+
 // ParseRepoRef 解析 owner/repo、owner/repo@rev、datasets/owner/repo、hf://、Hub URL。
 func ParseRepoRef(raw string) (RepoRef, bool) {
 	raw = strings.TrimSpace(raw)

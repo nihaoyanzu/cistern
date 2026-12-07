@@ -240,6 +240,21 @@ func (e *Engine) getOrDownload(ctx context.Context, opt Options, allowFollowerRe
 		notifyAcquired(opt)
 		return &Result{Entry: entry, ContentType: entry.ContentType, Size: entry.Size, FromCache: true, Strategy: "cache"}, nil
 	}
+	if opt.Platform == "huggingface" {
+		if entry, file, ok := e.OpenEquivalentHF(ctx, opt.metaSource(), opt.Headers); ok {
+			file.Close()
+			if opt.Prefetch {
+				pl := e.limiters.Get(opt.Platform)
+				if err := e.acquireTaskSlot(ctx, pl, opt); err != nil {
+					return nil, err
+				}
+				defer pl.ReleaseTask(opt.Boost)
+			}
+			notifyProgress(opt, entry.Size, entry.Size)
+			notifyHit(opt)
+			return &Result{Entry: entry, ContentType: entry.ContentType, Size: entry.Size, FromCache: true, Strategy: "cache"}, nil
+		}
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	wait := &inflightWait{done: make(chan struct{}), mode: inflightModeFetch, cancel: cancel}
 	actual, loaded := e.inflight.LoadOrStore(opt.CacheKey, wait)

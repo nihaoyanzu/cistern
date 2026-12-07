@@ -94,6 +94,11 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 			return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
 		}
 	}
+	if m.Platform == "huggingface" {
+		if entry, f, ok := s.dl.OpenEquivalentHF(prepareCtx, origURL, headers); ok {
+			return s.servePackageHit(w, r, entry, f, boost, onHit, onProgress)
+		}
+	}
 
 	headProbe := func() (int64, string, string, *downloader.HubFileMeta, error) {
 		headCtx, headCancel := context.WithTimeout(prepareCtx, 15*time.Second)

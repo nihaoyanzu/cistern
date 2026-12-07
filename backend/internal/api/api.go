@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -37,16 +38,17 @@ import (
 )
 
 type Server struct {
-	cfg      *config.Manager
-	cache    *cache.Manager
-	dl       *downloader.Engine
-	limiters *ratelimit.Registry
-	sched    *scheduler.Scheduler
-	prefetch *prefetch.Service
-	auth     *auth.Service
-	traffic  *traffic.Recorder
-	log      *zap.Logger
-	updater  *update.Checker
+	cfg            *config.Manager
+	cache          *cache.Manager
+	dl             *downloader.Engine
+	limiters       *ratelimit.Registry
+	sched          *scheduler.Scheduler
+	prefetch       *prefetch.Service
+	auth           *auth.Service
+	traffic        *traffic.Recorder
+	log            *zap.Logger
+	updater        *update.Checker
+	downloadSecret []byte
 
 	catalogMu         sync.RWMutex
 	catalogNames      []string
@@ -79,6 +81,10 @@ func New(cfg *config.Manager, c *cache.Manager, dl *downloader.Engine, lim *rate
 		updater:     update.New(cfg, log),
 		searchCache: map[string]searchCacheEntry{},
 	}
+	s.downloadSecret = make([]byte, 32)
+	if _, err := rand.Read(s.downloadSecret); err != nil {
+		panic(err)
+	}
 	// 升级前取消全部活跃任务（含预拉取），重启后内存队列也会清空
 	s.updater.BeforeApply = func() {
 		if s.sched != nil {
@@ -99,6 +105,7 @@ func (s *Server) Routes() http.Handler {
 	r.Handle("/metrics", promhttp.Handler())
 
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Get("/packages/entry/file", s.downloadPackageEntry)
 		r.Post("/login", s.login)
 		r.Get("/public/guide", s.getPublicGuide)
 		r.Get("/public/stats", s.getStats) // 说明首页只读仪表盘，无需登录
@@ -115,6 +122,8 @@ func (s *Server) Routes() http.Handler {
 			r.Get("/queue", s.getQueue)
 			r.Delete("/queue", s.clearQueue)
 			r.Post("/prefetch", s.postPrefetch)
+			r.Get("/hf/files", s.getHFFiles)
+			r.Get("/packages/entry/download", s.getPackageDownloadLink)
 			r.Delete("/prefetch", s.deletePrefetch)
 			r.Get("/cache", s.getCache)
 			r.Delete("/cache", s.clearCache)

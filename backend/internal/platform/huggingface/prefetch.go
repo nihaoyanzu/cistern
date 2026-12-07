@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -33,10 +35,10 @@ func (p *HuggingFacePlatform) OwnsPrefetchItem(item string) bool {
 				return true
 			}
 		}
-		_, ok := hfhandler.ParseRepoRef(item)
+		_, _, ok := hfhandler.SplitRepoFileSelector(item)
 		return ok
 	}
-	_, ok := hfhandler.ParseRepoRef(item)
+	_, _, ok := hfhandler.SplitRepoFileSelector(item)
 	return ok
 }
 
@@ -51,7 +53,7 @@ func (p *HuggingFacePlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv,
 			return []string{item}, nil
 		}
 	}
-	ref, ok := hfhandler.ParseRepoRef(item)
+	ref, selector, ok := hfhandler.SplitRepoFileSelector(item)
 	if !ok {
 		return nil, fmt.Errorf("无效 huggingface 仓库引用: %s", item)
 	}
@@ -70,7 +72,31 @@ func (p *HuggingFacePlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv,
 	treeURL := hfhandler.TreeAPIURL(up, ref.RepoType, ref.ID, ref.Revision)
 	headers := http.Header{}
 	_ = p.InjectUpstreamAuth(env.Ctx, headers, env.Cfg, "")
-	status, respHeader, body, getErr := env.Backend.ProxyBytes(env.Ctx, http.MethodGet, treeURL, headers, nil, "huggingface", true)
+	var status int
+	var respHeader http.Header
+	var body []byte
+	var getErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		status, respHeader, body, getErr = env.Backend.ProxyBytes(env.Ctx, http.MethodGet, treeURL, headers, nil, "huggingface", true)
+		if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+			break
+		}
+		if attempt == 2 {
+			break
+		}
+		wait := time.Duration(attempt+1) * time.Second
+		if seconds, err := strconv.Atoi(respHeader.Get("Retry-After")); err == nil && seconds > 0 {
+			wait = time.Duration(seconds) * time.Second
+		}
+		if wait > 30*time.Second {
+			wait = 30 * time.Second
+		}
+		select {
+		case <-env.Ctx.Done():
+			return nil, env.Ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 	if getErr != nil || status < 200 || status >= 300 {
 		return nil, fmt.Errorf("hf tree %s: status=%d err=%v", treeURL, status, getErr)
 	}
@@ -90,7 +116,13 @@ func (p *HuggingFacePlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv,
 	files := hfhandler.FilePathsFromTree(entries)
 	urls := make([]string, 0, len(files))
 	for _, fp := range files {
+		if !hfhandler.MatchesFileSelector(fp, selector) {
+			continue
+		}
 		urls = append(urls, hfhandler.ResolveFileURL(fileUp, ref.RepoType, ref.ID, ref.Revision, fp))
+	}
+	if len(urls) == 0 && selector != "" {
+		return nil, fmt.Errorf("hf file not found: %s", selector)
 	}
 	if env.Log != nil {
 		env.Log.Info("prefetch huggingface resolved",
