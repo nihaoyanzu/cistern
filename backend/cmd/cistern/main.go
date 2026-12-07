@@ -75,6 +75,20 @@ func main() {
 	} else if n > 0 {
 		log.Info("purged orphan temp files", zap.Int("count", n))
 	}
+	// 旧版本在取消/中断后会留下「长度正常、内容大段空洞」的条目，本地无法修复，只能重新下载。
+	// 这类残缺用长度校验发现不了，靠实际占用块数识别；启动时清掉，下次请求自然重新拉取。
+	purged, err := cacheMgr.PurgeSparseEntries()
+	if err != nil {
+		log.Warn("detect corrupt cache entries", zap.Error(err))
+	}
+	for _, e := range purged {
+		log.Warn("purged corrupt cache entry (sparse file: only part of the bytes were ever written)",
+			zap.String("key", e.Key),
+			zap.String("url", e.SourceURL),
+			zap.Int64("declared_size", e.Size),
+			zap.Int64("allocated", e.Allocated),
+		)
+	}
 
 	limiters := ratelimit.NewRegistry(cfg.RateLimit, cfg.Scheduler.Prefetch.IdleQuotaRatio)
 	limiters.SetInteractiveTaskReserve(cfg.Scheduler.Prefetch.OnInteractive == "continue")

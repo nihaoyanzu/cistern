@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -43,16 +44,20 @@ type Entry struct {
 	Digest       string    `json:"digest,omitempty"`
 	ETag         string    `json:"etag,omitempty"`
 	UpstreamETag string    `json:"upstream_etag,omitempty"` // 上游响应 ETag，用于条件请求续期
-	RepoCommit   string    `json:"repo_commit,omitempty"`   // HF X-Repo-Commit，供 huggingface_hub 识别 Hub 端点
+	// UpstreamDigest 上游声明的内容 sha256（HF 的 X-Linked-Etag / git LFS oid）。
+	// 与 Digest 的区别：这是上游的断言、本地未重算，用于后续校验或排查，不作为可信摘要使用。
+	UpstreamDigest string `json:"upstream_digest,omitempty"`
+	RepoCommit     string `json:"repo_commit,omitempty"` // HF X-Repo-Commit，供 huggingface_hub 识别 Hub 端点
 }
 
 // Meta 写入缓存时的附加元数据
 type Meta struct {
-	SourceURL    string
-	Kind         string
-	Digest       string
-	UpstreamETag string // 上游响应 ETag，用于条件请求续期
-	RepoCommit   string // HF X-Repo-Commit
+	SourceURL      string
+	Kind           string
+	Digest         string
+	UpstreamETag   string // 上游响应 ETag，用于条件请求续期
+	UpstreamDigest string // 上游声明的内容 sha256（本地未校验）
+	RepoCommit     string // HF X-Repo-Commit
 	// DigestTrusted 为 true 时表示调用方已校验 Digest（如流式边下边 hash），
 	// Put 对已是 64 位 hex 的摘要不再整文件重读（大文件入库关键路径）。
 	DigestTrusted bool
@@ -75,6 +80,9 @@ type Stats struct {
 	WaterWarn        bool             `json:"water_warn"`
 	WaterCrit        bool             `json:"water_crit"`
 	ByPlatform       map[string]int64 `json:"by_platform,omitempty"` // 各平台已用字节
+	// ExpiredSize 已过 TTL 但仍留在盘上的字节数（宽限窗口内可被续期）。
+	// 超过宽限窗口后由后台 reaper 回收，这里只做可见性。
+	ExpiredSize int64 `json:"expired_size,omitempty"`
 }
 
 type Manager struct {
@@ -96,6 +104,15 @@ type Manager struct {
 	digestIndex   map[string]map[string]struct{}
 	deleteEpoch   map[string]uint64
 	activeGuards  map[string]int
+
+	// chunkBuf 暂存分片标记，攒批后一次事务落盘：38GB 文件约 7800 个分片，
+	// 逐个 bbolt Update 就是 7800 次 fsync。
+	chunkMu  sync.Mutex
+	chunkBuf []ChunkMark
+
+	// Stats 会被仪表盘高频轮询；磁盘余量与 tmp_* 扫描（ReadDir）缓存短时间。
+	statsCache Stats
+	statsAt    time.Time
 }
 
 var errCacheClearing = fmt.Errorf("cache clearing")
@@ -129,6 +146,24 @@ func (m *Manager) ObjectLayoutMigrateStats() (moved, skipped, missing, pruned in
 const (
 	cacheCounterKey = "stats.cache"
 	persistEvery    = 5 * time.Second
+	// 中断下载遗留的 tmp_* 文件不占配额也不入库，运行期定期回收
+	staleTempSweepEvery = 10 * time.Minute
+	// 1 小时没动静的临时件就是死文件了；预分配已移除，残留大小即真实进度，不会白占满容量
+	staleTempTTL = time.Hour
+	// 分片标记攒批大小：一次事务写 N 条，崩溃最多重下 N 个分片
+	chunkMarkBatch   = 64
+	chunkMarkRetain  = 14 * 24 * time.Hour // 分片续传标记的硬保留期
+	chunkPruneEvery  = time.Hour
+	statsCacheTTL    = 2 * time.Second
+	diskReserveBytes = int64(1) << 30
+)
+
+// 过期条目的回收策略。过期后不立刻删：主流程是「过期 → 条件请求 → 304 续期」，
+// 立刻删会让每次过期都退化成整包回源；但也不能永久留着，否则过期冷数据会把
+// 配额吃到上限（只靠 LRU 淘汰时才释放）。宽限期后由后台 reaper 删除。
+var (
+	reapEvery = 10 * time.Minute
+	reapGrace = 24 * time.Hour
 )
 
 type cacheCounters struct {
@@ -243,6 +278,14 @@ func (m *Manager) persistLoop() {
 	defer close(m.done)
 	t := time.NewTicker(persistEvery)
 	defer t.Stop()
+	sweep := time.NewTicker(staleTempSweepEvery)
+	defer sweep.Stop()
+	maintain := time.NewTicker(chunkPruneEvery)
+	defer maintain.Stop()
+	reap := time.NewTicker(reapEvery)
+	defer reap.Stop()
+	// 启动时先扫一遍：进程停机期间过期的条目不用等到第一个 tick。
+	_, _ = m.ReapExpired(reapGrace)
 	for {
 		select {
 		case <-m.stop:
@@ -251,7 +294,16 @@ func (m *Manager) persistLoop() {
 			m.mu.Unlock()
 			m.saveCounters()
 			return
+		case <-reap.C:
+			_, _ = m.ReapExpired(reapGrace)
+		case <-maintain.C:
+			m.pruneChunkMarks()
+		case <-sweep.C:
+			// 取消/失败的任务不会回收入库，中断的大文件临时件会一直占盘；
+			// 只清理足够旧的文件，避免动到正在进行的下载
+			_, _ = m.PurgeTempFilesOlderThan(staleTempTTL)
 		case <-t.C:
+			_ = m.FlushChunkMarks()
 			m.saveCounters()
 		}
 	}
@@ -264,6 +316,8 @@ func (m *Manager) Close() error {
 		close(m.stop)
 	}
 	<-m.done
+	// persistLoop 已退出，这里同步把缓冲的分片标记写完，别把续传信息丢掉
+	_ = m.FlushChunkMarks()
 	return m.db.Close()
 }
 
@@ -804,29 +858,36 @@ func (m *Manager) Put(key, srcPath, contentType string, ttlSeconds int, meta Met
 		return nil, err
 	}
 	etag := ""
-	if digestHex != "" {
+	switch {
+	case digestHex != "":
 		etag = `"` + digestHex + `"`
-	} else {
+	case trustedDigestHex(meta.UpstreamDigest) != "":
+		// 上游声明的内容摘要（HF git LFS oid）：作为强校验器下发，
+		// 客户端（如 huggingface_hub）可据此判定本地副本无需重下。
+		etag = `"` + trustedDigestHex(meta.UpstreamDigest) + `"`
+	default:
 		etag = fmt.Sprintf(`W/"%d-%d"`, info.Size(), time.Now().Unix())
 	}
 	entry := &Entry{
-		Key:          key,
-		FilePath:     dst,
-		ContentType:  contentType,
-		Size:         info.Size(),
-		CreatedAt:    time.Now(),
-		LastAccess:   time.Now(),
-		TTLSeconds:   ttlSeconds,
-		SourceURL:    meta.SourceURL,
-		Kind:         kind,
-		Digest:       digestHex,
-		ETag:         etag,
-		UpstreamETag: meta.UpstreamETag,
-		RepoCommit:   meta.RepoCommit,
+		Key:            key,
+		FilePath:       dst,
+		ContentType:    contentType,
+		Size:           info.Size(),
+		CreatedAt:      time.Now(),
+		LastAccess:     time.Now(),
+		TTLSeconds:     ttlSeconds,
+		SourceURL:      meta.SourceURL,
+		Kind:           kind,
+		Digest:         digestHex,
+		ETag:           etag,
+		UpstreamETag:   meta.UpstreamETag,
+		UpstreamDigest: trustedDigestHex(meta.UpstreamDigest),
+		RepoCommit:     meta.RepoCommit,
 	}
 	if err := m.putMetaLocked(entry); err != nil {
 		return nil, err
 	}
+	m.invalidateStatsLocked()
 	// 刚写入的条目禁止被同一次淘汰删掉（单文件接近/超过配额时尤甚）
 	_ = m.evictLocked(entry.Key)
 	return entry, nil
@@ -864,8 +925,28 @@ func (m *Manager) PutBytes(key string, body []byte, contentType string, ttlSecon
 	if err := os.MkdirAll(m.dir, 0o755); err != nil {
 		return nil, err
 	}
-	tmp := filepath.Join(m.dir, "tmp_"+safeCacheKey(key))
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+	// 先占写租约再建临时文件：否则 Clear 在「创建 tmp」与「Put 持租约」之间
+	// 的窗口里会 PurgeTempFiles 删掉它，导致随后的 Put 报 no such file。
+	if err := m.HoldWrite(); err != nil {
+		return nil, err
+	}
+	defer m.ReleaseWrite()
+
+	// 每写一个请求独占临时文件：固定 tmp_<key> 在并发 PutBytes 同一 key 时会被
+	// 另一个 writer rename 走，导致后续 open/stat 失败（曾出现 no such file）。
+	f, err := os.CreateTemp(m.dir, "tmp_"+safeCacheKey(key)+"_")
+	if err != nil {
+		return nil, err
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o644)
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
 	defer os.Remove(tmp)
@@ -985,9 +1066,28 @@ func (m *Manager) Clear(abortInflight func()) error {
 func (m *Manager) Stats() Stats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var total int64
+	// 仪表盘每 2 秒轮询一次，而这里要全桶 json.Unmarshal + 扫 tmp_*（ReadDir）+ statfs；
+	// 短时间内复用上次结果，命中计数仍取实时值，条目变化时 invalidateStatsLocked 会失效缓存。
+	if !m.statsAt.IsZero() && time.Since(m.statsAt) < statsCacheTTL {
+		out := m.statsCache
+		hits, misses, byHit, byMiss := m.hit.snapshot()
+		out.Hits, out.Misses = hits, misses
+		out.HitsByPlatform = byHit
+		out.MissesByPlatform = byMiss
+		out.MaxSize = m.maxSize
+		used := out.TotalSize + out.PendingSize
+		out.UsageRatio = 0
+		if m.maxSize > 0 {
+			out.UsageRatio = float64(used) / float64(m.maxSize)
+		}
+		out.WaterWarn = out.UsageRatio >= 0.80
+		out.WaterCrit = out.UsageRatio >= 0.92
+		return out
+	}
+	var total, expired int64
 	var n int
 	byPlat := map[string]int64{}
+	now := time.Now()
 	_ = m.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketMeta)
 		return b.ForEach(func(_, v []byte) error {
@@ -995,6 +1095,9 @@ func (m *Manager) Stats() Stats {
 			if json.Unmarshal(v, &e) == nil {
 				total += e.Size
 				n++
+				if ttl := effectiveEntryTTL(e); ttl > 0 && now.Sub(e.CreatedAt) > time.Duration(ttl)*time.Second {
+					expired += e.Size
+				}
 				p := ClassifyPlatform(e)
 				byPlat[p] += e.Size
 			}
@@ -1009,8 +1112,8 @@ func (m *Manager) Stats() Stats {
 		ratio = float64(used) / float64(m.maxSize)
 	}
 	hits, misses, byHit, byMiss := m.hit.snapshot()
-	free, ok := diskFreeBytes(m.dir)
-	return Stats{
+	free, ok := diskFreeFn(m.dir)
+	st := Stats{
 		Entries:          n,
 		TotalSize:        total,
 		PendingSize:      pending,
@@ -1025,7 +1128,63 @@ func (m *Manager) Stats() Stats {
 		WaterWarn:        ratio >= 0.80,
 		WaterCrit:        ratio >= 0.92,
 		ByPlatform:       byPlat,
+		ExpiredSize:      expired,
 	}
+	m.statsCache = st
+	m.statsAt = time.Now()
+	return st
+}
+
+// invalidateStatsLocked 条目增删后让 Stats 缓存立即失效（调用方已持 m.mu）。
+func (m *Manager) invalidateStatsLocked() {
+	m.statsAt = time.Time{}
+}
+
+// diskFreeFn 便于测试替换（生产代码始终用 diskFreeBytes）。
+var diskFreeFn = diskFreeBytes
+
+// SpaceError 表示本地磁盘余量不足。
+type SpaceError struct {
+	Need int64
+	Free int64
+}
+
+func (e *SpaceError) Error() string {
+	return fmt.Sprintf("insufficient disk space: need %s, free %s", fmtBytes(e.Need), fmtBytes(e.Free))
+}
+
+// EnsureSpace 在写入前校验磁盘余量：写满盘再失败等于白下载几个小时。
+// 预留量随需求增长并按 1GiB 封顶，避免小文件被大文件的余量策略误伤。
+// 不预留并发任务的份额（多个任务同时通过检查是可能的），只挡住明显放不下的情况。
+func (m *Manager) EnsureSpace(need int64) error {
+	if need <= 0 {
+		return nil
+	}
+	free, ok := diskFreeFn(m.dir)
+	if !ok {
+		return nil
+	}
+	reserve := need / 4
+	if reserve > diskReserveBytes {
+		reserve = diskReserveBytes
+	}
+	if free < need+reserve {
+		return &SpaceError{Need: need, Free: free}
+	}
+	return nil
+}
+
+func fmtBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for x := n / unit; x >= unit; x /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // pendingBytesUnlocked 统计缓存根目录下在飞临时文件（调用方已持 m.mu 或可接受竞态）。
@@ -1172,6 +1331,16 @@ func (m *Manager) PurgeIncomplete() (int, error) {
 
 // PurgeTempFiles 清理缓存目录下孤儿临时文件（tmp_*）
 func (m *Manager) PurgeTempFiles() (int, error) {
+	return m.purgeTempFiles(func(os.FileInfo) bool { return true })
+}
+
+// PurgeTempFilesOlderThan 只清理 mtime 早于 ttl 的临时文件，避免误删正在写入的大文件。
+func (m *Manager) PurgeTempFilesOlderThan(ttl time.Duration) (int, error) {
+	cutoff := time.Now().Add(-ttl)
+	return m.purgeTempFiles(func(info os.FileInfo) bool { return info.ModTime().Before(cutoff) })
+}
+
+func (m *Manager) purgeTempFiles(shouldRemove func(os.FileInfo) bool) (int, error) {
 	entries, err := os.ReadDir(m.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1186,6 +1355,10 @@ func (m *Manager) PurgeTempFiles() (int, error) {
 		}
 		name := e.Name()
 		if !strings.HasPrefix(name, "tmp_") {
+			continue
+		}
+		info, statErr := e.Info()
+		if statErr != nil || !shouldRemove(info) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(m.dir, name)); err == nil {
@@ -1204,18 +1377,50 @@ type ChunkMark struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// MarkChunks 记录已完成的分片。写入先进内存缓冲，攒够 chunkMarkBatch 再落盘；
+// 缓冲丢失只会导致崩溃后多下几个分片，不影响正确性，但能省掉每个分片一次 fsync。
 func (m *Manager) MarkChunks(url string, totalSize int64, etag string, ranges [][2]int64) error {
+	now := time.Now()
+	m.chunkMu.Lock()
+	for _, r := range ranges {
+		m.chunkBuf = append(m.chunkBuf, ChunkMark{
+			URL: url, TotalSize: totalSize, ETag: etag, Start: r[0], End: r[1], UpdatedAt: now,
+		})
+	}
+	if len(m.chunkBuf) < chunkMarkBatch {
+		m.chunkMu.Unlock()
+		return nil
+	}
+	batch := m.chunkBuf
+	m.chunkBuf = nil
+	m.chunkMu.Unlock()
+	return m.flushChunkMarks(batch)
+}
+
+// FlushChunkMarks 立即落盘缓冲区内的分片标记。
+func (m *Manager) FlushChunkMarks() error {
+	m.chunkMu.Lock()
+	batch := m.chunkBuf
+	m.chunkBuf = nil
+	m.chunkMu.Unlock()
+	if len(batch) == 0 {
+		return nil
+	}
+	return m.flushChunkMarks(batch)
+}
+
+// flushChunkMarks 单事务写多条。chunkMu 与 m.mu 不嵌套，避免与 ClearChunks 交叉死锁。
+func (m *Manager) flushChunkMarks(marks []ChunkMark) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketChunks)
-		for _, r := range ranges {
-			mark := ChunkMark{
-				URL: url, TotalSize: totalSize, ETag: etag, Start: r[0], End: r[1], UpdatedAt: time.Now(),
+		for _, mark := range marks {
+			data, err := json.Marshal(mark)
+			if err != nil {
+				return err
 			}
-			key := chunkKey(url, r[0], r[1])
-			data, _ := json.Marshal(mark)
-			if err := b.Put([]byte(key), data); err != nil {
+			if err := b.Put(chunkKey(mark.URL, mark.Start, mark.End), data); err != nil {
 				return err
 			}
 		}
@@ -1228,35 +1433,74 @@ func (m *Manager) GetChunks(url string, totalSize int64, etag string, ttlHours i
 	defer m.mu.Unlock()
 	var out [][2]int64
 	cutoff := time.Now().Add(-time.Duration(ttlHours) * time.Hour)
+	prefix := chunkURLPrefix(url)
 	_ = m.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(bucketChunks)
-		return b.ForEach(func(_, v []byte) error {
+		c := tx.Bucket(bucketChunks).Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
 			var mark ChunkMark
 			if json.Unmarshal(v, &mark) != nil {
-				return nil
+				continue
 			}
-			if etag == "" || mark.ETag != etag || mark.URL != url || mark.TotalSize != totalSize {
-				return nil
+			if etag == "" || mark.ETag != etag || mark.TotalSize != totalSize {
+				continue
 			}
 			if mark.UpdatedAt.Before(cutoff) {
-				return nil
+				continue
 			}
 			out = append(out, [2]int64{mark.Start, mark.End})
-			return nil
-		})
+		}
+		return nil
 	})
 	return out
 }
 
 func (m *Manager) ClearChunks(url string) error {
+	// 先丢弃内存里该 URL 的待写标记，否则它们可能在删除后又被 flush 写回去。
+	m.chunkMu.Lock()
+	if len(m.chunkBuf) > 0 {
+		kept := m.chunkBuf[:0]
+		for _, mark := range m.chunkBuf {
+			if mark.URL != url {
+				kept = append(kept, mark)
+			}
+		}
+		m.chunkBuf = kept
+	}
+	m.chunkMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(bucketChunks)
+		prefix := chunkURLPrefix(url)
+		var keys [][]byte
+		c := b.Cursor()
+		// 前缀对齐后只扫这一个 URL 的分片，不再全桶遍历
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			keys = append(keys, append([]byte{}, k...))
+		}
+		for _, k := range keys {
+			_ = b.Delete(k)
+		}
+		return nil
+	})
+}
+
+// pruneChunkMarks 清理过期分片标记，以及旧键格式（无前缀，无法被前缀查找命中）的残留。
+func (m *Manager) pruneChunkMarks() {
+	cutoff := time.Now().Add(-chunkMarkRetain)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = m.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketChunks)
 		var keys [][]byte
 		_ = b.ForEach(func(k, v []byte) error {
+			if !bytes.ContainsRune(k, ':') {
+				keys = append(keys, append([]byte{}, k...))
+				return nil
+			}
 			var mark ChunkMark
-			if json.Unmarshal(v, &mark) == nil && mark.URL == url {
+			if json.Unmarshal(v, &mark) != nil || mark.UpdatedAt.Before(cutoff) {
 				keys = append(keys, append([]byte{}, k...))
 			}
 			return nil
@@ -1268,9 +1512,19 @@ func (m *Manager) ClearChunks(url string) error {
 	})
 }
 
-func chunkKey(url string, start, end int64) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", url, start, end)))
-	return hex.EncodeToString(sum[:16])
+// chunkURLPrefix 以 URL 哈希为前缀，使同一 URL 的分片在桶内连续，查找/删除都只需前缀扫描。
+func chunkURLPrefix(url string) []byte {
+	sum := sha256.Sum256([]byte(url))
+	return []byte(hex.EncodeToString(sum[:12]) + ":")
+}
+
+func chunkKey(url string, start, end int64) []byte {
+	key := make([]byte, 0, 24+1+41)
+	key = append(key, chunkURLPrefix(url)...)
+	key = strconv.AppendInt(key, start, 10)
+	key = append(key, ':')
+	key = strconv.AppendInt(key, end, 10)
+	return key
 }
 
 func (m *Manager) putMetaLocked(entry *Entry) error {
@@ -1313,8 +1567,77 @@ func (m *Manager) deleteLocked(key string) error {
 	})
 	if err == nil {
 		m.removeDigestKeyLocked(entry.Digest, key)
+		m.invalidateStatsLocked()
 	}
 	return err
+}
+
+// ReapExpired 删除「TTL 过期且超过宽限窗口」的条目，返回删除条数与释放字节数。
+// 只处理有 TTL 的条目；在飞写入（activeGuards）和刚被替换的条目会跳过。
+func (m *Manager) ReapExpired(grace time.Duration) (int, int64) {
+	if grace < 0 {
+		grace = 0
+	}
+	now := time.Now()
+	type victim struct {
+		key       string
+		size      int64
+		createdAt time.Time
+	}
+	var victims []victim
+	_ = m.db.View(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketMeta).ForEach(func(k, v []byte) error {
+			var e Entry
+			if json.Unmarshal(v, &e) != nil {
+				return nil
+			}
+			ttl := effectiveEntryTTL(e)
+			if ttl <= 0 {
+				return nil // 没有 TTL 的条目靠容量淘汰，不在这里动
+			}
+			if e.CreatedAt.IsZero() {
+				return nil // 元数据异常：宁可留着等校验，不按零值时间误删
+			}
+			deadline := e.CreatedAt.Add(time.Duration(ttl) * time.Second).Add(grace)
+			if now.Before(deadline) {
+				return nil
+			}
+			victims = append(victims, victim{key: string(k), size: e.Size, createdAt: e.CreatedAt})
+			return nil
+		})
+	})
+	if len(victims) == 0 {
+		return 0, 0
+	}
+
+	var n int
+	var freed int64
+	for _, v := range victims {
+		m.mu.Lock()
+		if m.clearing || m.activeGuards[v.key] > 0 {
+			m.mu.Unlock()
+			continue // 清空缓存中/正在下载，别拔
+		}
+		// 扫描到此条之间可能已被回源替换成新条目，按 CreatedAt 确认再删
+		var cur Entry
+		_ = m.db.View(func(tx *bbolt.Tx) error {
+			if raw := tx.Bucket(bucketMeta).Get([]byte(v.key)); raw != nil {
+				_ = json.Unmarshal(raw, &cur)
+			}
+			return nil
+		})
+		if cur.Key == "" || !cur.CreatedAt.Equal(v.createdAt) {
+			m.mu.Unlock()
+			continue
+		}
+		err := m.deleteLocked(v.key)
+		m.mu.Unlock()
+		if err == nil {
+			n++
+			freed += v.size
+		}
+	}
+	return n, freed
 }
 
 func (m *Manager) evictLocked(protectKeys ...string) error {
@@ -1352,6 +1675,7 @@ func (m *Manager) evictLocked(protectKeys ...string) error {
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].e.LastAccess.Before(items[j].e.LastAccess)
 	})
+	var victims []string
 	for _, it := range items {
 		if total <= target {
 			break
@@ -1359,8 +1683,21 @@ func (m *Manager) evictLocked(protectKeys ...string) error {
 		if _, skip := protect[it.key]; skip {
 			continue
 		}
-		_ = m.deleteLocked(it.key)
+		victims = append(victims, it.key)
 		total -= it.e.Size
+	}
+	if len(victims) == 0 {
+		return nil
+	}
+	// 一次淘汰可能有几千条，而每条 deleteLocked 都带一次 bbolt fsync：
+	// 全程持锁会把整个缓存读写路径卡住数秒（调小配额时尤其明显）。
+	// 这里放开锁逐条删除，让等待中的请求能插进来；返回前恢复调用方的持锁约定。
+	m.mu.Unlock()
+	defer m.mu.Lock()
+	for _, key := range victims {
+		m.mu.Lock()
+		_ = m.deleteLocked(key)
+		m.mu.Unlock()
 	}
 	return nil
 }
