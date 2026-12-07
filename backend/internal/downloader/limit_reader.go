@@ -20,6 +20,15 @@ func cloneHeader(h http.Header) http.Header {
 		copy(cp, vals)
 		out[k] = cp
 	}
+	// 客户端带来的条件/区间头不能透给上游：下载器自己按续传进度设置 Range，
+	// 否则「Range: bytes=0-1023」会让上游回一个 206，1024 字节就被当成整个文件入库。
+	for _, k := range []string{
+		"Range", "If-Range",
+		"If-None-Match", "If-Modified-Since",
+		"If-Match", "If-Unmodified-Since",
+	} {
+		out.Del(k)
+	}
 	return out
 }
 

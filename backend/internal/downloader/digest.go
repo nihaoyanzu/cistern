@@ -26,6 +26,9 @@ var digestCount atomic.Int64
 
 const maxRememberedDigests = 100000
 
+// digestSaveDebounce 落盘节流：整份 digests.json 有 20MB+，频繁重写会持续占用磁盘带宽
+const digestSaveDebounce = 30 * time.Second
+
 var (
 	digestPersistPath string
 	digestPersistMu   sync.Mutex
@@ -99,7 +102,9 @@ func scheduleDigestSave() {
 	digestSaveSched = true
 	digestPersistMu.Unlock()
 	go func() {
-		time.Sleep(2 * time.Second)
+		// 摘要只是个加速器（丢了就重新校验），不值得每 2 秒重写整份 20MB+ 文件；
+		// 大批量下载时这里会持续 dirty，写成 30 秒节流 + 退出时 FlushDigests 兜底。
+		time.Sleep(digestSaveDebounce)
 		flushDigests()
 	}()
 }

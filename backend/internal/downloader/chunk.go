@@ -30,7 +30,7 @@ func (e *Engine) fetchChunk(ctx context.Context, pl *ratelimit.PlatformLimiter, 
 		return statusError(resp.StatusCode, resp.Header, authCanRetry)
 	}
 	if identityETag != "" {
-		if got := resp.Header.Get("ETag"); got != "" && got != identityETag {
+		if got := resp.Header.Get("ETag"); etagChanged(identityETag, got) {
 			e.logETagMismatch(opt, resp, "chunk", identityETag, got, start)
 			return &FailError{Code: CodeContentChanged, Msg: "etag changed", Class: ClassContentChanged, Cause: errContentChanged}
 		}

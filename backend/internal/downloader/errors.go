@@ -36,6 +36,7 @@ const (
 	CodeNotFound           = "not_found"
 	CodeBadContent         = "upstream_bad_content"
 	CodeCancelled          = "cancelled"
+	CodeDiskFull           = "disk_full"
 )
 
 var (
@@ -46,6 +47,8 @@ var (
 	errUpstreamStall       = errors.New("upstream read stalled")
 	// pause 期间停读后连接可能已僵死，调用方应换新请求重试
 	errPrefetchReconnect = errors.New("prefetch reconnect after pause")
+	// 客户端连接已断开：写响应失败后不该再向上游续传
+	errClientGone = errors.New("client gone")
 )
 
 // FailError 带稳定 code 的失败，供调度器 End 与前端展示。

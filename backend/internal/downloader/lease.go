@@ -29,8 +29,11 @@ type prefetchLease struct {
 	acquireWait chan struct{}
 }
 
+// newPrefetchLease 接管 download() 已获取的任务槽。
+// 交互下载同样要持有租约：waitPrefetchGate 对非预取直接返回，close 时统一释放；
+// 否则每次交互下载都会泄漏一个任务槽，累计到 MaxConcurrent 后所有请求永久阻塞。
 func newPrefetchLease(e *Engine, pl *ratelimit.PlatformLimiter, opt Options) *prefetchLease {
-	if !opt.Prefetch || pl == nil {
+	if pl == nil {
 		return nil
 	}
 	return &prefetchLease{e: e, pl: pl, opt: opt, held: true}

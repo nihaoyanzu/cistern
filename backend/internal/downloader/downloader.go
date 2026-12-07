@@ -53,6 +53,8 @@ type Options struct {
 	OnAuthFail func(ctx context.Context, headers http.Header, challenge http.Header) error
 	// IdentityETag 首次探测到的上游 ETag（可选）；续传校验用
 	IdentityETag string
+	// LinkedDigest 上游声明的内容 sha256（HF X-Linked-Etag，即 git LFS oid）；仅用于入库记录与校验器。
+	LinkedDigest string
 	DeleteEpoch  uint64
 }
 

@@ -73,6 +73,12 @@ func (m *HubFileMeta) GetRepoCommit() string {
 	return commit
 }
 
+// GetLinkedEtag 返回重定向链上捕获的 X-Linked-Etag（HF 的内容 sha256，可空）。
+func (m *HubFileMeta) GetLinkedEtag() string {
+	_, etag, _ := m.snapshot()
+	return etag
+}
+
 // CopyFrom 把 src 已捕获的 Hub 头合并进来（用于 HEAD 探测结果注入后续 GET/stream ctx）。
 func (m *HubFileMeta) CopyFrom(src *HubFileMeta) {
 	if m == nil || src == nil || m == src {
@@ -97,7 +103,10 @@ func ApplyHubFileMetaHeaders(w http.ResponseWriter, meta *HubFileMeta, final htt
 	if w == nil {
 		return
 	}
-	commit, etag, size := meta.snapshot()
+	commit, etag, size := "", "", ""
+	if meta != nil {
+		commit, etag, size = meta.snapshot()
+	}
 	if commit == "" && final != nil {
 		commit = strings.TrimSpace(final.Get("X-Repo-Commit"))
 	}

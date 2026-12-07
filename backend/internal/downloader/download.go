@@ -16,6 +16,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// minKeepPartialBytes 低于该进度时失败后不留半成品（续传没有价值）。
+// 用变量而非常量：测试需要把阈值调小。
+var minKeepPartialBytes = int64(64) << 20
+
 func (e *Engine) download(ctx context.Context, opt Options) (*Result, error) {
 	opt.resolveExpectedDigest()
 	opt.DeleteEpoch = e.cache.BeginGuardedWrite(opt.CacheKey)
@@ -92,7 +96,7 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	if opt.HasKnownSize && !afterWipe {
 		size = opt.KnownSize
 	} else {
-		hs, hct, finalURL, etag, err := e.headWithETag(ctx, opt)
+		probe, err := e.headProbe(ctx, opt)
 		if err != nil {
 			authCan := opt.OnAuthFail != nil
 			cl := classifyUpstreamAuth(err, 0, authCan)
@@ -100,7 +104,7 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 				if refreshErr := e.tryAuthRefresh(ctx, &opt, AuthChallengeOf(err)); refreshErr != nil {
 					return nil, fail(CodeAuthFailed, refreshErr.Error(), ClassAuthPermanent, refreshErr)
 				}
-				hs, hct, finalURL, etag, err = e.headWithETag(ctx, opt)
+				probe, err = e.headProbe(ctx, opt)
 			}
 			if err != nil {
 				var upstreamFailure *FailError
@@ -112,18 +116,18 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 				}
 				return e.downloadSerial(ctx, pl, opt, lease, ct, "serial")
 			}
-			_ = etag
 		}
-		size = hs
-		if hct != "" {
-			ct = hct
+		size = probe.Size
+		if probe.CT != "" {
+			ct = probe.CT
 		}
-		if finalURL != "" {
-			opt.URL = finalURL
+		if probe.FinalURL != "" {
+			opt.URL = probe.FinalURL
 		}
-		if etag != "" {
-			opt.IdentityETag = etag
+		if probe.ETag != "" {
+			opt.IdentityETag = probe.ETag
 		}
+		opt.LinkedDigest = probe.LinkedDigest
 	}
 	if size < 0 {
 		return e.downloadSerial(ctx, pl, opt, lease, ct, "serial")
@@ -138,7 +142,11 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	tmp := e.cache.TempPath(opt.CacheKey)
 	resume := false
 	if !afterWipe {
-		if st, err := os.Stat(tmp); err == nil && st.Size() == size {
+		// 过去这里用 st.Size() == size 判断续传，前提是文件被预分配到完整长度。
+		// 预分配会让「只写了 295MB 的 38GB 文件」看起来完整，正是坏条目的成因，已移除。
+		// 现在残留文件长度 = 已写入的最大偏移，只要非空且不超长就尝试续传，
+		// 真正跳过哪些分片完全由 chunks 标记决定（未标记的分片会重下并覆盖）。
+		if st, err := os.Stat(tmp); err == nil && st.Size() > 0 && st.Size() <= size {
 			resume = true
 		} else {
 			_ = os.Remove(tmp)
@@ -151,8 +159,10 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	if err != nil {
 		return nil, err
 	}
+	// 不预分配：WriteAt 越过 EOF 会自动扩展，失败时文件大小即真实写入量，
+	// 既不会伪装成完整文件，也不会在失败后留下一个满长度的空壳。
 	if !resume {
-		if err := f.Truncate(size); err != nil {
+		if err := f.Truncate(0); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -176,6 +186,8 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	doneSet := map[[2]int64]bool{}
 	var already int64
 	if resume {
+		// 同进程上一次尝试的分片标记可能还在内存缓冲里，先落盘再读，避免误重下
+		_ = e.cache.FlushChunkMarks()
 		for _, r := range e.cache.GetChunks(chunkIdentity, size, opt.IdentityETag, opt.ChunkTTLHours) {
 			for _, ch := range chunks {
 				if r == [2]int64{ch.start, ch.end} {
@@ -189,6 +201,10 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	var downloaded atomic.Int64
 	downloaded.Store(already)
 	notifyProgress(opt, already, size)
+	// 写盘前先确认放得下：38GB 的文件下到 90% 才 ENOSPC 等于白费几个小时
+	if err := e.cache.EnsureSpace(size - already); err != nil {
+		return nil, fail(CodeDiskFull, err.Error(), ClassHard, err)
+	}
 	onBytes := func(n int64) {
 		if n <= 0 {
 			return
@@ -407,12 +423,53 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 		}
 	}
 	wg.Wait()
-	_ = f.Close()
 
 	mu.Lock()
 	err = fileErr
 	mu.Unlock()
+
+	// 并行路径事先按完整长度 Truncate 预分配，因此残缺文件在 stat 上和完整文件一样长。
+	// 调度循环在 jobCtx 取消时会直接 break 且不产生分块级错误，若不在这里校验覆盖度，
+	// 就会把一个带空洞的文件 PUT 成完整缓存（实测出现 38GB 条目仅约 295MB 真实数据）。
+	if err == nil {
+		if ctxErr := jobCtx.Err(); ctxErr != nil {
+			err = wrapClassified(ctxErr, false)
+		} else if got := downloaded.Load(); got != size {
+			err = &FailError{
+				Code:  CodeStalled,
+				Msg:   fmt.Sprintf("incomplete parallel download: %d/%d bytes", got, size),
+				Class: ClassTransient,
+				Cause: errUpstreamStall,
+			}
+		}
+	}
+	// 先落盘再入库：元数据比数据更早持久化会让崩溃后出现「满长但内容空洞」的条目
+	if err == nil {
+		if syncErr := f.Sync(); syncErr != nil {
+			err = syncErr
+		}
+	}
+	_ = f.Close()
+
+	if err == nil {
+		// 最后一道防线：按分片乱序 WriteAt，只要有一片没落盘（取消/崩溃/标记超前），
+		// 文件长度依然等于总长，只有实际占用块数能暴露缺口。宁可重下也不能入库脏数据。
+		if verifyErr := cache.VerifyFileAllocated(tmp, size); verifyErr != nil {
+			err = &FailError{
+				Code:  CodeStalled,
+				Msg:   verifyErr.Error(),
+				Class: ClassTransient,
+				Cause: errUpstreamStall,
+			}
+		}
+	}
+
 	if err != nil {
+		// 失败后别把半成品留在盘上：分片标记只为续传服务，
+		// 进度过低（或文件很小）时续传几乎没有价值，直接回收，避免垃圾堆积。
+		if got := downloaded.Load(); got < minKeepPartialBytes || got*20 < size {
+			e.wipePartial(opt)
+		}
 		// 并发已降到 1 仍失败：可恢复错误改串行兜底
 		c := ClassOf(err)
 		if e.gov.Limit(host, ceiling) <= 1 && (c == ClassTransient || c == ClassRateLimit) {
@@ -422,6 +479,7 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 					zap.Error(err),
 				)
 			}
+			e.wipePartial(opt)
 			return e.downloadSerial(ctx, pl, opt, lease, ct, "serial")
 		}
 		return nil, err
@@ -435,14 +493,15 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 
 	repoCommit, _, _ := HubFileMetaFrom(ctx).snapshot()
 	entry, err := e.cache.Put(opt.CacheKey, tmp, ct, opt.TTLSeconds, cache.Meta{
-		SourceURL:     opt.metaSource(),
-		Kind:          opt.metaKind(),
-		Digest:        opt.ExpectedSHA256,
-		DigestTrusted: strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
-		DeleteEpoch:   opt.DeleteEpoch,
-		GuardDelete:   true,
-		UpstreamETag:  opt.IdentityETag,
-		RepoCommit:    repoCommit,
+		SourceURL:      opt.metaSource(),
+		Kind:           opt.metaKind(),
+		Digest:         opt.ExpectedSHA256,
+		UpstreamDigest: opt.LinkedDigest,
+		DigestTrusted:  strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
+		DeleteEpoch:    opt.DeleteEpoch,
+		GuardDelete:    true,
+		UpstreamETag:   opt.IdentityETag,
+		RepoCommit:     repoCommit,
 	})
 	if err != nil {
 		return nil, err

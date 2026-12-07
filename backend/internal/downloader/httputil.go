@@ -112,6 +112,34 @@ func (e *Engine) doGET(ctx context.Context, method, rawURL string, headers http.
 	return nil, last
 }
 
+// stripWeakETagPrefix 去掉 RFC 7232 的弱校验前缀（W/）。
+func stripWeakETagPrefix(etag string) string {
+	if len(etag) >= 2 && (etag[0] == 'W' || etag[0] == 'w') && etag[1] == '/' {
+		return etag[2:]
+	}
+	return etag
+}
+
+// etagEquivalent 用弱比较判断两个 ETag 是否指代同一份内容（RFC 7232 §2.3.2）。
+// 关键场景：hf-mirror 等镜像对 HEAD/首块返回强 ETag（"abc"），对 Range GET 返回弱 ETag（W/"abc"）——
+// 裸字符串比较会把同一份文件判成内容变更，导致进度作废、整包重下、续传反复失败。
+func etagEquivalent(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	return stripWeakETagPrefix(a) == stripWeakETagPrefix(b)
+}
+
+// etagChanged 上游未给 ETag 时视为未变更，避免丢失校验能力的上游直接失败。
+func etagChanged(expected, actual string) bool {
+	if actual == "" {
+		return false
+	}
+	return !etagEquivalent(expected, actual)
+}
+
 func (e *Engine) logETagMismatch(opt Options, resp *http.Response, stage, expected, actual string, offset int64) {
 	if e.log == nil {
 		return

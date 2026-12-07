@@ -68,6 +68,7 @@ func (e *Engine) downloadSerial(ctx context.Context, pl *ratelimit.PlatformLimit
 }
 
 func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformLimiter, opt Options, lease *prefetchLease, ct, strategy, tmp string) (*Result, error) {
+	hubMeta := HubFileMetaFrom(ctx)
 	if err := pl.AcquireConn(ctx, !opt.Prefetch); err != nil {
 		return nil, err
 	}
@@ -102,6 +103,10 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 	}
 	defer resp.Body.Close()
 
+	// 没请求 Range（have==0）却收到 206：body 只是片段，绝不能当成整份文件写盘入库
+	if have == 0 && resp.StatusCode == http.StatusPartialContent {
+		return nil, &FailError{Code: CodeContentChanged, Msg: "upstream returned partial content for a full request", Class: ClassTransient, Cause: errContentChanged}
+	}
 	// 续传：要 206；若上游忽略 Range 回 200，则从头重写
 	restart := false
 	switch {
@@ -119,10 +124,14 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 		return nil, statusError(resp.StatusCode, resp.Header, opt.OnAuthFail != nil)
 	}
 	if opt.IdentityETag != "" {
-		if got := resp.Header.Get("ETag"); got != "" && got != opt.IdentityETag {
+		if got := resp.Header.Get("ETag"); etagChanged(opt.IdentityETag, got) {
 			e.logETagMismatch(opt, resp, "serial", opt.IdentityETag, got, have)
 			return nil, &FailError{Code: CodeContentChanged, Msg: "etag changed", Class: ClassContentChanged, Cause: errContentChanged}
 		}
+	}
+	// 单连接路径的响应头也带着 HF 的内容摘要声明，顺带记下来（零额外 IO）
+	if opt.LinkedDigest == "" {
+		opt.LinkedDigest = linkedDigest(resp.Header, hubMeta)
 	}
 	if total := parseContentRangeTotal(resp.Header.Get("Content-Range")); total > 0 && opt.HasKnownSize && opt.KnownSize > 0 && total != opt.KnownSize {
 		return nil, &FailError{Code: CodeContentChanged, Msg: "content-range total mismatch", Class: ClassContentChanged, Cause: errContentChanged}
@@ -226,6 +235,11 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 		}
 		wantSize = total
 	}
+	if wantSize > 0 {
+		if err := e.cache.EnsureSpace(wantSize - have); err != nil {
+			return nil, fail(CodeDiskFull, err.Error(), ClassHard, err)
+		}
+	}
 	if total > 0 {
 		notifyProgress(opt, have, total)
 	} else if have > 0 {
@@ -256,6 +270,11 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 		cleanup = false
 		return nil, err
 	}
+	// 先落盘再入库，避免元数据比数据更早持久化
+	if syncErr := f.Sync(); syncErr != nil {
+		cleanup = false
+		return nil, syncErr
+	}
 	if err := f.Close(); err != nil {
 		cleanup = false
 		return nil, err
@@ -272,13 +291,14 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 	}
 	repoCommit, _, _ := HubFileMetaFrom(ctx).snapshot()
 	entry, err := e.cache.Put(opt.CacheKey, tmp, ct, opt.TTLSeconds, cache.Meta{
-		SourceURL:     opt.metaSource(),
-		Kind:          opt.metaKind(),
-		Digest:        opt.ExpectedSHA256,
-		DigestTrusted: strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
-		DeleteEpoch:   opt.DeleteEpoch,
-		GuardDelete:   true,
-		RepoCommit:    repoCommit,
+		SourceURL:      opt.metaSource(),
+		Kind:           opt.metaKind(),
+		Digest:         opt.ExpectedSHA256,
+		UpstreamDigest: opt.LinkedDigest,
+		DigestTrusted:  strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
+		DeleteEpoch:    opt.DeleteEpoch,
+		GuardDelete:    true,
+		RepoCommit:     repoCommit,
 	})
 	if err != nil {
 		return nil, err

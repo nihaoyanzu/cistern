@@ -63,7 +63,7 @@ func (e *Engine) OpenEquivalentHF(ctx context.Context, sourceURL string, headers
 		if !matchCommit && !matchETag {
 			continue
 		}
-		if matchCommit && etag != "" && candidate.UpstreamETag != "" && candidate.UpstreamETag != etag {
+		if matchCommit && etag != "" && etagChanged(candidate.UpstreamETag, etag) {
 			continue
 		}
 		if entry, file, ok := e.cache.Open(candidate.Key, "huggingface"); ok {
