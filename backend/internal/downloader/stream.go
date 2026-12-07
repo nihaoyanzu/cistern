@@ -324,7 +324,7 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 			}
 			_ = os.Remove(tmp)
 			cleanupTmp = true
-			return nil, ct, written, err
+			return nil, ct, written, &FailError{Code: CodeDigestMismatch, Msg: err.Error(), Class: ClassContentChanged, Cause: errDigestMismatch}
 		}
 		if len(exp) == 64 {
 			digest = strings.ToLower(sum)
@@ -340,7 +340,7 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 			}
 			_ = os.Remove(tmp)
 			cleanupTmp = true
-			return nil, ct, written, err
+			return nil, ct, written, &FailError{Code: CodeDigestMismatch, Msg: err.Error(), Class: ClassContentChanged, Cause: errDigestMismatch}
 		} else if strings.TrimSpace(digest) != "" {
 			digestTrusted = true
 		}

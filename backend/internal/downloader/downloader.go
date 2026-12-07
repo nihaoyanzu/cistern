@@ -18,22 +18,23 @@ import (
 )
 
 type Options struct {
-	URL            string // 实际上游 GET/Range 地址（可为重定向后 URL）
-	SourceURL      string // 写入缓存的稳定源 URL；空则用 URL
-	CacheKey       string // 必须基于重定向前的路径 URL，勿随 302 变化
-	ContentType    string
-	Concurrency    int
-	ChunkSize      int64
-	MinSize        int64 // 并行流式阈值；0 则用默认 100KiB
-	TTLSeconds     int
-	Platform       string
-	Prefetch       bool
-	Boost          bool   // 小文件插队槽
-	TaskID         string // 调度器任务 id；预取门闩（P0 pause / P1>P2）用
-	Headers        http.Header
-	ChunkTTLHours  int
-	Kind           string // package | metadata，默认 package
-	ExpectedSHA256 string // 期望内容摘要（无则跳过校验）
+	URL                  string // 实际上游 GET/Range 地址（可为重定向后 URL）
+	SourceURL            string // 写入缓存的稳定源 URL；空则用 URL
+	CacheKey             string // 必须基于重定向前的路径 URL，勿随 302 变化
+	ContentType          string
+	Concurrency          int
+	ChunkSize            int64
+	MinSize              int64 // 并行流式阈值；0 则用默认 100KiB
+	TTLSeconds           int
+	Platform             string
+	Prefetch             bool
+	Boost                bool   // 小文件插队槽
+	TaskID               string // 调度器任务 id；预取门闩（P0 pause / P1>P2）用
+	Headers              http.Header
+	ChunkTTLHours        int
+	Kind                 string // package | metadata，默认 package
+	ExpectedSHA256       string // 期望内容摘要（无则跳过校验）
+	IntegrityFallbackURL string // 校验失败后可尝试的可信文件源；空时 PyPI 自动使用官方文件源
 	// KnownSize：>=0 使用该大小并跳过 HEAD；-1 表示未知长度走串行；未设置时用 HasKnownSize=false
 	HasKnownSize bool
 	KnownSize    int64
@@ -62,16 +63,17 @@ type Result struct {
 }
 
 type Engine struct {
-	cache        *cache.Manager
-	limiters     *ratelimit.Registry
-	client       *http.Client
-	headClient   *http.Client // HEAD 专用：不复用连接，避免连接池卡死
-	log          *zap.Logger
-	idleRatio    func() float64
-	traffic      *traffic.Recorder
-	inflight     sync.Map                 // cacheKey -> *inflightWait
-	prefetchGate func(taskID string) bool // 可选：P1>P2 等调度门闩
-	gov          *HostGovernor
+	cache            *cache.Manager
+	limiters         *ratelimit.Registry
+	client           *http.Client
+	headClient       *http.Client // HEAD 专用：不复用连接，避免连接池卡死
+	log              *zap.Logger
+	idleRatio        func() float64
+	traffic          *traffic.Recorder
+	inflight         sync.Map                 // cacheKey -> *inflightWait
+	badDigestSources sync.Map                 // source URL + expected digest -> mirror returned wrong bytes
+	prefetchGate     func(taskID string) bool // 可选：P1>P2 等调度门闩
+	gov              *HostGovernor
 }
 
 type inflightMode int

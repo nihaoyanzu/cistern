@@ -28,8 +28,16 @@ func (e *Engine) ServePackage(ctx context.Context, w http.ResponseWriter, opt Op
 		}
 		return serveCachedFile(w, entry, f, opt.Boost, opt.RangeHeader, "HIT")
 	}
+	fallbackURL := integrityFallbackURL(opt)
+	usingFallback := false
 
 	for try := 0; try < 3; try++ {
+		if fallbackURL != "" && !usingFallback {
+			if _, bad := e.badDigestSources.Load(badDigestSourceKey(opt)); bad {
+				opt = withIntegrityFallback(opt, fallbackURL)
+				usingFallback = true
+			}
+		}
 		label, done, err := e.servePackageOnce(ctx, w, opt)
 		if done {
 			return label, err
@@ -119,6 +127,11 @@ func (e *Engine) servePackageOnce(ctx context.Context, w http.ResponseWriter, op
 	// - 对慢上游镜像更可靠，避免 pip ReadTimeout
 	// 预取下载使用 GetOrDownload → download（并行分片），不经过此路径。
 	entry, _, _, err = e.streamToClientAndCache(ctx, w, opt)
+	if err != nil && ErrorCode(err) == CodeDigestMismatch {
+		if fallback := integrityFallbackURL(opt); fallback != "" && opt.URL != fallback {
+			e.badDigestSources.Store(badDigestSourceKey(opt), struct{}{})
+		}
+	}
 	wait.err = err
 	wait.entry = entry
 	if entry != nil {

@@ -281,6 +281,8 @@ pip ──► /simple/     index (links rewritten to the download service)
        HIT ✅ local    MISS ❌ backfill (optional upstream proxy) → cache
 ```
 
+For PyPI files with an index SHA-256, Cistern checks the bytes before caching. A mismatch discards the file and partial progress, then retries from `files.pythonhosted.org` against the same expected hash. If both sources disagree with the index, the download fails without caching either file. Small files (up to 8 MiB) are verified before being sent to pip; larger files stream immediately, so a failed first response may require the client to retry, after which Cistern uses the official source.
+
 ✨ Prefetch, live queues, package search — all in the admin UI; **🧹 Clear** on the queue page nukes by scope (finished / prefetch-only / 💥 incl. P0).  
 🎚️ Rate limits: **System → pull rate** (bandwidth shaping hits prefetch only; **interactive P0 stays full-speed**).  
 🚀 Online upgrade + **Restart service** → **System → ⚠️ Danger zone** (blocked mid-upgrade so you don’t half-swap a running binary).

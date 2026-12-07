@@ -313,6 +313,20 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		http.Error(w, err.Error(), code)
 	}
 
+	// 小型 PyPI 制品先完成整包校验，镜像摘要不符时可在向 pip 发包前回源纠错。
+	// 大文件继续流式传输，避免等待整包下载触发 pip 的读超时。
+	const verifyBeforeServeLimit = 8 << 20
+	if !prefetch && m.Platform == "pypi" && expectedSHA != "" &&
+		opt.RangeHeader == "" && hasSize && size > 0 && size <= verifyBeforeServeLimit {
+		res, err := s.dl.GetOrDownload(serveCtx, opt)
+		if err != nil {
+			writeUpstreamErr(err, false)
+			return "miss", "verified", err
+		}
+		label, _, err := s.serveDownloadResultFull(w, res, fileBoost)
+		return label, res.Strategy, err
+	}
+
 	if !prefetch {
 		tw := &writeTrack{ResponseWriter: w}
 		label, err := s.dl.ServePackage(serveCtx, tw, opt)

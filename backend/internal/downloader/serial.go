@@ -268,7 +268,7 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 	notifyProgress(opt, final, final)
 	opt.resolveExpectedDigest()
 	if err := verifyAndRemember(tmp, opt); err != nil {
-		return nil, err
+		return nil, &FailError{Code: CodeDigestMismatch, Msg: err.Error(), Class: ClassContentChanged, Cause: errDigestMismatch}
 	}
 	repoCommit, _, _ := HubFileMetaFrom(ctx).snapshot()
 	entry, err := e.cache.Put(opt.CacheKey, tmp, ct, opt.TTLSeconds, cache.Meta{

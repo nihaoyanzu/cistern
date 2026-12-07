@@ -40,10 +40,23 @@ func (e *Engine) download(ctx context.Context, opt Options) (*Result, error) {
 	notifyAcquired(opt)
 
 	contentRetries := 0
+	fallbackURL := integrityFallbackURL(opt)
+	usedFallback := false
 	for {
 		res, err := e.downloadOnce(ctx, pl, opt, lease, contentRetries > 0)
 		if err == nil {
 			return res, nil
+		}
+		if ErrorCode(err) == CodeDigestMismatch && fallbackURL != "" && !usedFallback {
+			e.wipePartial(opt)
+			opt = withIntegrityFallback(opt, fallbackURL)
+			usedFallback = true
+			contentRetries = 0
+			if e.log != nil {
+				e.log.Warn("digest mismatch; retrying official file source",
+					zap.String("source", opt.metaSource()), zap.String("fallback", fallbackURL), zap.Error(err))
+			}
+			continue
 		}
 		c := ClassOf(err)
 		if c == ClassContentChanged && contentRetries < 1 {
@@ -56,6 +69,9 @@ func (e *Engine) download(ctx context.Context, opt Options) (*Result, error) {
 				)
 			}
 			continue
+		}
+		if c == ClassContentChanged {
+			e.wipePartial(opt)
 		}
 		return res, wrapClassified(err, false)
 	}
