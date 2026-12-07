@@ -133,6 +133,10 @@ func main() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
 	log.Info("shutting down")
+	if err := pf.PrepareShutdown(); err != nil {
+		log.Error("save pending work on shutdown", zap.Error(err))
+	}
+	downloader.FlushDigests()
 	cancel()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()

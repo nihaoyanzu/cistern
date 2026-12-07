@@ -14,11 +14,13 @@ import (
 	"go.uber.org/zap"
 )
 
-func (s *Service) startOne(ctx context.Context, rawURL, platHint string) {
-	s.startOneAttempt(ctx, rawURL, platHint, 0)
-}
-
-func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, attempt int) {
+func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, attempt int, token workToken) {
+	s.mu.Lock()
+	current := s.tokenCurrentLocked(token) && ctx.Err() == nil && !s.shuttingDown
+	s.mu.Unlock()
+	if !current {
+		return
+	}
 	host := ""
 	if u, err := url.Parse(rawURL); err == nil {
 		host = u.Host
@@ -26,11 +28,18 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 	gov := s.dl.HostGov()
 	if gov != nil && !gov.TryBeginPrefetch(host) {
 		// Host 文件槽满：入等待队列，不消耗 attempt
-		s.enqueueWaiting(rawURL, platHint, attempt)
+		s.enqueueWaiting(rawURL, platHint, attempt, token)
 		return
 	}
 
 	s.mu.Lock()
+	if !s.tokenCurrentLocked(token) || ctx.Err() != nil || s.shuttingDown {
+		s.mu.Unlock()
+		if gov != nil {
+			gov.EndPrefetch(host)
+		}
+		return
+	}
 	if _, ok := s.cancel[rawURL]; ok {
 		s.mu.Unlock()
 		if gov != nil {
@@ -40,7 +49,15 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 		return
 	}
 	cctx, cancel := context.WithCancel(ctx)
+	s.nextRunID++
+	runID := s.nextRunID
 	s.cancel[rawURL] = cancel
+	s.active[rawURL] = waitingItem{url: rawURL, platform: platHint, attempt: attempt}
+	if s.activeRun == nil {
+		s.activeRun = map[string]uint64{}
+	}
+	s.activeRun[rawURL] = runID
+	s.savePendingLocked()
 	s.mu.Unlock()
 
 	go func() {
@@ -48,9 +65,7 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 			if gov != nil {
 				gov.EndPrefetch(host)
 			}
-			s.mu.Lock()
-			delete(s.cancel, rawURL)
-			s.mu.Unlock()
+			s.finishRun(rawURL, runID)
 			cancel()
 			// 释放文件槽后唤醒等待中的同批预取
 			go s.drainWaiting(s.root)
@@ -119,7 +134,7 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 			Concurrency:    pcfg.Download.Concurrency,
 			ChunkSize:      pcfg.Download.ChunkSize,
 			MinSize:        pcfg.Download.MinSize,
-			TTLSeconds:     cfg.Cache.PackageTTLSeconds,
+			TTLSeconds:     downloader.PackageTTL(platName, rawURL, cfg.Cache.PackageTTLSeconds),
 			Platform:       platName,
 			Prefetch:       true,
 			TaskID:         taskID,
@@ -142,7 +157,7 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 					zap.Int("next_attempt", attempt+1),
 					zap.Error(err),
 				)
-				s.enqueueDelayed(rawURL, platHint, attempt+1)
+				s.enqueueDelayed(rawURL, platHint, attempt+1, token)
 				return
 			}
 			s.sched.End(taskID, err)
@@ -153,4 +168,16 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 		}
 		s.sched.End(taskID, nil)
 	}()
+}
+
+func (s *Service) finishRun(rawURL string, runID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeRun[rawURL] != runID {
+		return
+	}
+	delete(s.cancel, rawURL)
+	delete(s.active, rawURL)
+	delete(s.activeRun, rawURL)
+	s.savePendingLocked()
 }

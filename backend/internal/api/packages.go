@@ -217,7 +217,13 @@ func (s *Server) deletePackageEntry(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "key required", http.StatusBadRequest)
 		return
 	}
-	if err := s.cache.Delete(key); err != nil {
+	if entry, ok := s.cache.GetRaw(key); ok && s.prefetch != nil {
+		s.prefetch.Cancel(entry.SourceURL)
+	}
+	if s.dl != nil {
+		s.dl.CancelInFlight(key)
+	}
+	if err := s.cache.DeleteRequested(key); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

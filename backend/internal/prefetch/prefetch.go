@@ -29,6 +29,12 @@ type manualItem struct {
 	Platform string // 提交时的模块；空则由展开认领者决定
 }
 
+type workToken struct {
+	all           uint64
+	platform      string
+	platformEpoch uint64
+}
+
 type Service struct {
 	cfg   *config.Manager
 	cache *cache.Manager
@@ -36,35 +42,111 @@ type Service struct {
 	sched *scheduler.Scheduler
 	log   *zap.Logger
 
-	mu      sync.Mutex
-	manual  []manualItem
-	cancel  map[string]context.CancelFunc
-	root    context.Context
-	delayed []delayedItem
-	waiting []waitingItem // Host 文件槽满时排队，不耗 attempt
+	mu               sync.Mutex
+	drainMu          sync.Mutex
+	manual           []manualItem
+	cancel           map[string]context.CancelFunc
+	active           map[string]waitingItem
+	activeRun        map[string]uint64
+	nextRunID        uint64
+	transit          map[uint64]waitingItem
+	nextTransitID    uint64
+	allEpoch         uint64
+	platformEpoch    map[string]uint64
+	shuttingDown     bool
+	lastPersist      time.Time
+	persistScheduled bool
+	root             context.Context
+	delayed          []delayedItem
+	waiting          []waitingItem // Host 文件槽满时排队，不耗 attempt
 }
 
 func New(cfg *config.Manager, c *cache.Manager, dl *downloader.Engine, sched *scheduler.Scheduler, log *zap.Logger) *Service {
 	return &Service{
-		cfg:    cfg,
-		cache:  c,
-		dl:     dl,
-		sched:  sched,
-		log:    log,
-		cancel: map[string]context.CancelFunc{},
-		root:   context.Background(),
+		cfg:           cfg,
+		cache:         c,
+		dl:            dl,
+		sched:         sched,
+		log:           log,
+		cancel:        map[string]context.CancelFunc{},
+		active:        map[string]waitingItem{},
+		activeRun:     map[string]uint64{},
+		transit:       map[uint64]waitingItem{},
+		platformEpoch: map[string]uint64{},
+		root:          context.Background(),
+	}
+}
+
+// Work taken out of a queue must still be current when it starts or requeues.
+func (s *Service) tokenLocked(rawURL, platformHint string) workToken {
+	platformName := normalizePrefetchPlatform(platformHint)
+	if platformName == "" {
+		platformName = platformNameForItem(rawURL)
+	}
+	return workToken{all: s.allEpoch, platform: platformName, platformEpoch: s.platformEpoch[platformName]}
+}
+
+func (s *Service) tokenCurrentLocked(token workToken) bool {
+	return token.all == s.allEpoch && token.platformEpoch == s.platformEpoch[token.platform]
+}
+
+func (s *Service) invalidateMatching(platform string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidateMatchingLocked(platform)
+}
+
+func (s *Service) invalidateMatchingLocked(platform string) {
+	if platform == "" {
+		s.allEpoch++
+	} else {
+		s.platformEpoch[platform]++
 	}
 }
 
 func (s *Service) Start(ctx context.Context) {
 	s.root = ctx
+	s.restorePending()
 	go s.loop(ctx)
+	go s.drainManual(ctx)
+	go s.drainDelayed(ctx)
+	go s.drainWaiting(ctx)
+}
+
+// PrepareShutdown freezes the durable queue before cancellation unwinds workers.
+func (s *Service) PrepareShutdown() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.persistPendingNowLocked(); err != nil {
+		return err
+	}
+	s.shuttingDown = true
+	return nil
+}
+
+func (s *Service) ResumeAfterFailedRestart() {
+	s.mu.Lock()
+	s.shuttingDown = false
+	for id, item := range s.transit {
+		s.waiting = append(s.waiting, item)
+		delete(s.transit, id)
+	}
+	s.persistPendingNowLocked()
+	s.mu.Unlock()
+	go s.drainManual(s.root)
+	go s.drainDelayed(s.root)
+	go s.drainWaiting(s.root)
 }
 
 // EnqueuePlatform 接受包文件 URL 或各平台规格；platform 为提交页模块，下载任务沿用该平台。
-func (s *Service) EnqueuePlatform(items []string, platform string) {
+func (s *Service) EnqueuePlatform(items []string, platform string) error {
 	platform = normalizePrefetchPlatform(platform)
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return fmt.Errorf("service is restarting")
+	}
+	previous := len(s.manual)
 	for _, it := range items {
 		it = strings.TrimSpace(it)
 		if it == "" {
@@ -72,8 +154,14 @@ func (s *Service) EnqueuePlatform(items []string, platform string) {
 		}
 		s.manual = append(s.manual, manualItem{Spec: it, Platform: platform})
 	}
+	if err := s.persistPendingNowLocked(); err != nil {
+		s.manual = s.manual[:previous]
+		s.mu.Unlock()
+		return err
+	}
 	s.mu.Unlock()
 	go s.drainManual(s.root)
+	return nil
 }
 
 func (s *Service) loop(ctx context.Context) {
@@ -96,32 +184,48 @@ func (s *Service) loop(ctx context.Context) {
 }
 
 func (s *Service) drainManual(ctx context.Context) {
-	s.mu.Lock()
-	items := append([]manualItem{}, s.manual...)
-	s.manual = nil
-	s.mu.Unlock()
-	for _, item := range items {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	for {
+		s.mu.Lock()
+		if len(s.manual) == 0 || ctx.Err() != nil || s.shuttingDown {
+			s.mu.Unlock()
+			return
+		}
+		item := s.manual[0]
+		token := s.tokenLocked(item.Spec, item.Platform)
+		s.mu.Unlock()
 		urls, ownerPlat, err := s.expandItem(ctx, item.Spec)
 		plat := item.Platform
 		if plat == "" {
 			plat = ownerPlat
 		}
+		s.mu.Lock()
+		current := s.tokenCurrentLocked(token) && !s.shuttingDown
+		s.mu.Unlock()
+		if !current || ctx.Err() != nil {
+			continue
+		}
 		if err != nil {
 			s.failResolve(item.Spec, plat, err)
-			continue
-		}
-		if len(urls) == 0 {
+		} else if len(urls) == 0 {
 			s.failResolve(item.Spec, plat, fmt.Errorf("未找到匹配文件"))
-			continue
+		} else {
+			s.log.Info("prefetch resolved",
+				zap.String("item", item.Spec),
+				zap.String("platform", plat),
+				zap.Int("files", len(urls)),
+			)
+			for _, u := range urls {
+				s.startOneAttempt(ctx, u, plat, 0, token)
+			}
 		}
-		s.log.Info("prefetch resolved",
-			zap.String("item", item.Spec),
-			zap.String("platform", plat),
-			zap.Int("files", len(urls)),
-		)
-		for _, u := range urls {
-			s.startOne(ctx, u, plat)
+		s.mu.Lock()
+		if len(s.manual) > 0 && s.manual[0] == item {
+			s.manual = s.manual[1:]
+			s.savePendingLocked()
 		}
+		s.mu.Unlock()
 	}
 }
 
@@ -249,8 +353,13 @@ func (s *Service) Cancel(urlOrID string) bool {
 		if c, ok := s.cancel[k]; ok {
 			c()
 			delete(s.cancel, k)
+			delete(s.active, k)
+			delete(s.activeRun, k)
 			stopped = true
 		}
+	}
+	if stopped {
+		s.savePendingLocked()
 	}
 	return stopped || marked
 }
@@ -259,9 +368,7 @@ func (s *Service) Cancel(urlOrID string) bool {
 func (s *Service) CancelMatching(platform string) int {
 	platform = normalizePrefetchPlatform(platform)
 	n := s.sched.CancelMatching(scheduler.Match{Platform: platform, PrefetchOnly: true}, true)
-	s.abortDownloadsMatching(platform)
-	s.clearManualMatching(platform)
-	s.clearDeferredMatching(platform)
+	s.clearPrefetchMatching(platform)
 	return n
 }
 
@@ -269,9 +376,7 @@ func (s *Service) CancelMatching(platform string) int {
 func (s *Service) Purge(platform string) (cancelled, cleared int) {
 	platform = normalizePrefetchPlatform(platform)
 	cancelled, cleared = s.sched.PurgePrefetch(platform)
-	s.abortDownloadsMatching(platform)
-	s.clearManualMatching(platform)
-	s.clearDeferredMatching(platform)
+	s.clearPrefetchMatching(platform)
 	return cancelled, cleared
 }
 
@@ -279,9 +384,7 @@ func (s *Service) Purge(platform string) (cancelled, cleared int) {
 func (s *Service) PurgeAll(platform string) (cancelled, cleared int) {
 	platform = normalizePrefetchPlatform(platform)
 	cancelled, cleared = s.sched.PurgeAll(platform)
-	s.abortDownloadsMatching(platform)
-	s.clearManualMatching(platform)
-	s.clearDeferredMatching(platform)
+	s.clearPrefetchMatching(platform)
 	return cancelled, cleared
 }
 
@@ -297,39 +400,47 @@ func normalizePrefetchPlatform(platform string) string {
 	}
 }
 
-func (s *Service) abortDownloadsMatching(platform string) {
+func (s *Service) clearPrefetchMatching(platform string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateMatchingLocked(platform)
 	cfg := s.cfg.Get()
 	for rawURL, cancel := range s.cancel {
 		if platform != "" {
-			_, _, name := resolvePlatform(cfg, rawURL, "")
+			name := normalizePrefetchPlatform(s.active[rawURL].platform)
+			if name == "" {
+				_, _, name = resolvePlatform(cfg, rawURL, "")
+			}
 			if name != platform {
 				continue
 			}
 		}
 		cancel()
 		delete(s.cancel, rawURL)
+		delete(s.active, rawURL)
+		delete(s.activeRun, rawURL)
 	}
-}
-
-func (s *Service) clearManualMatching(platform string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	for id, item := range s.transit {
+		if platform == "" || s.tokenLocked(item.url, item.platform).platform == platform {
+			delete(s.transit, id)
+		}
+	}
 	if platform == "" {
 		s.manual = nil
-		return
-	}
-	kept := s.manual[:0]
-	for _, it := range s.manual {
-		plat := it.Platform
-		if plat == "" {
-			plat = platformNameForItem(it.Spec)
+	} else {
+		kept := s.manual[:0]
+		for _, it := range s.manual {
+			plat := it.Platform
+			if plat == "" {
+				plat = platformNameForItem(it.Spec)
+			}
+			if plat != platform {
+				kept = append(kept, it)
+			}
 		}
-		if plat == platform {
-			continue
-		}
-		kept = append(kept, it)
+		s.manual = kept
 	}
-	s.manual = kept
+	s.clearDelayedLocked(platform)
+	s.clearWaitingLocked(platform)
+	s.savePendingLocked()
 }

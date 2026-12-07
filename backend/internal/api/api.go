@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -60,6 +61,9 @@ type Server struct {
 
 	searchCacheMu sync.Mutex
 	searchCache   map[string]searchCacheEntry
+	verifyMu      sync.RWMutex
+	verifyReport  pypiVerifyReport
+	verifyCancel  context.CancelFunc
 }
 
 type searchCacheEntry struct {
@@ -85,11 +89,19 @@ func New(cfg *config.Manager, c *cache.Manager, dl *downloader.Engine, lim *rate
 	if _, err := rand.Read(s.downloadSecret); err != nil {
 		panic(err)
 	}
-	// 升级前取消全部活跃任务（含预拉取），重启后内存队列也会清空
-	s.updater.BeforeApply = func() {
-		if s.sched != nil {
-			n := s.sched.CancelAllActive(false)
-			s.log.Info("update: cleared active tasks before upgrade", zap.Int("cancelled", n))
+	// Freeze the durable queue only when the verified executable is ready to run.
+	s.updater.BeforeApply = func() error {
+		if s.prefetch != nil {
+			if err := s.prefetch.PrepareShutdown(); err != nil {
+				return err
+			}
+		}
+		downloader.FlushDigests()
+		return nil
+	}
+	s.updater.AfterRestartFailure = func() {
+		if s.prefetch != nil {
+			s.prefetch.ResumeAfterFailedRestart()
 		}
 	}
 	return s
@@ -100,7 +112,7 @@ func (s *Server) Routes() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(s.cors)
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version.Version})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version.Version, "instance_id": hex.EncodeToString(s.downloadSecret[:8])})
 	})
 	r.Handle("/metrics", promhttp.Handler())
 
@@ -127,10 +139,14 @@ func (s *Server) Routes() http.Handler {
 			r.Delete("/prefetch", s.deletePrefetch)
 			r.Get("/cache", s.getCache)
 			r.Delete("/cache", s.clearCache)
+			r.Get("/cache/pypi/verify", s.getPyPIVerify)
+			r.Post("/cache/pypi/verify", s.startPyPIVerify)
+			r.Delete("/cache/pypi/verify", s.cancelPyPIVerify)
 			r.Get("/packages", s.listPackages)
 			r.Get("/packages/detail", s.getPackage)
 			r.Get("/packages/{name}", s.getPackage)
 			r.Delete("/packages/entry", s.deletePackageEntry)
+			r.Post("/packages/entries/delete", s.deletePackageEntries)
 			r.Get("/update", s.getUpdate)
 			r.Post("/update", s.postUpdate)
 			r.Delete("/update", s.deleteUpdate)
@@ -247,11 +263,37 @@ func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 type configUpdate struct {
-	UpstreamProxy *string                          `json:"upstream_proxy"`
-	Cache         *config.CacheConfig              `json:"cache"`
-	RateLimit     *config.RateLimitConfig          `json:"rate_limit"`
-	Scheduler     *config.SchedulerConfig          `json:"scheduler"`
-	Platforms     map[string]config.PlatformConfig `json:"platforms"`
+	UpstreamProxy         *string                          `json:"upstream_proxy"`
+	Cache                 *config.CacheConfig              `json:"cache"`
+	CachePatch            *cacheConfigPatch                `json:"cache_patch"`
+	RateLimit             *config.RateLimitConfig          `json:"rate_limit"`
+	Scheduler             *config.SchedulerConfig          `json:"scheduler"`
+	Platforms             map[string]config.PlatformConfig `json:"platforms"`
+	Download              *config.DownloadConfig           `json:"download"`
+	PlatformPatches       map[string]platformConfigPatch   `json:"platform_patches"`
+	PrefetchArtifactPatch *prefetchArtifactPatch           `json:"prefetch_artifact_patch"`
+}
+
+type cacheConfigPatch struct {
+	MaxSizeGB         *float64 `json:"max_size_gb"`
+	IndexTTLSeconds   *int     `json:"index_ttl_seconds"`
+	PackageTTLSeconds *int     `json:"package_ttl_seconds"`
+}
+
+type platformConfigPatch struct {
+	Enabled          *bool   `json:"enabled"`
+	Upstream         *string `json:"upstream"`
+	FileUpstream     *string `json:"file_upstream"`
+	MetadataUpstream *string `json:"metadata_upstream"`
+	UpstreamToken    *string `json:"upstream_token"`
+}
+
+type prefetchArtifactPatch struct {
+	ArtifactMode    *string   `json:"artifact_mode"`
+	ExtraWheelTags  *[]string `json:"extra_wheel_tags"`
+	TargetPython    *[]string `json:"target_python"`
+	TargetPlatforms *[]string `json:"target_platforms"`
+	TargetPlatform  *string   `json:"target_platform"`
 }
 
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
@@ -272,6 +314,17 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 			c.Cache.PackageTTLSeconds = body.Cache.PackageTTLSeconds
 			c.Cache.ChunkTTLHours = body.Cache.ChunkTTLHours
 		}
+		if patch := body.CachePatch; patch != nil {
+			if patch.MaxSizeGB != nil {
+				c.Cache.MaxSizeGB = *patch.MaxSizeGB
+			}
+			if patch.IndexTTLSeconds != nil {
+				c.Cache.IndexTTLSeconds = *patch.IndexTTLSeconds
+			}
+			if patch.PackageTTLSeconds != nil {
+				c.Cache.PackageTTLSeconds = *patch.PackageTTLSeconds
+			}
+		}
 		if body.RateLimit != nil {
 			c.RateLimit = *body.RateLimit
 		}
@@ -287,6 +340,52 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 				c.Platforms[name] = p
 			}
 		}
+		for name, patch := range body.PlatformPatches {
+			current, ok := c.Platforms[name]
+			if !ok {
+				continue
+			}
+			if patch.Enabled != nil {
+				current.Enabled = *patch.Enabled
+			}
+			if patch.Upstream != nil {
+				current.Upstream = *patch.Upstream
+			}
+			if patch.FileUpstream != nil {
+				current.FileUpstream = *patch.FileUpstream
+			}
+			if patch.MetadataUpstream != nil {
+				current.MetadataUpstream = *patch.MetadataUpstream
+			}
+			if patch.UpstreamToken != nil {
+				current.UpstreamToken = *patch.UpstreamToken
+			}
+			c.Platforms[name] = current
+		}
+		if body.Download != nil {
+			for name, current := range c.Platforms {
+				current.Download = *body.Download
+				c.Platforms[name] = current
+			}
+		}
+		if patch := body.PrefetchArtifactPatch; patch != nil {
+			pf := &c.Scheduler.Prefetch
+			if patch.ArtifactMode != nil {
+				pf.ArtifactMode = *patch.ArtifactMode
+			}
+			if patch.ExtraWheelTags != nil {
+				pf.ExtraWheelTags = append([]string(nil), (*patch.ExtraWheelTags)...)
+			}
+			if patch.TargetPython != nil {
+				pf.TargetPython = append([]string(nil), (*patch.TargetPython)...)
+			}
+			if patch.TargetPlatforms != nil {
+				pf.TargetPlatforms = append([]string(nil), (*patch.TargetPlatforms)...)
+			}
+			if patch.TargetPlatform != nil {
+				pf.TargetPlatform = *patch.TargetPlatform
+			}
+		}
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -298,7 +397,7 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiters.SetIdleRatio(cfg.Scheduler.Prefetch.IdleQuotaRatio)
 	s.limiters.SetInteractiveTaskReserve(cfg.Scheduler.Prefetch.OnInteractive == "continue")
-	if body.Cache != nil {
+	if body.Cache != nil || body.CachePatch != nil {
 		s.cache.SetMaxSizeGB(cfg.Cache.MaxSizeGB)
 	}
 	if body.UpstreamProxy != nil && s.dl != nil {
@@ -442,8 +541,6 @@ func (s *Server) clearQueue(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "finished":
 		n := s.sched.ClearFinishedMatching(platform)
-		// 同步清延迟重试/文件槽等待，避免失败任务从列表消失后仍偷偷再下
-		s.prefetch.ClearDeferredMatching(platform)
 		writeJSON(w, http.StatusOK, map[string]any{"cancelled": 0, "cleared": n})
 	case "prefetch":
 		// 仅取消 P1/P2 并清理终态（成功/已取消/失败）；交互 P0 不受影响
@@ -583,7 +680,10 @@ func (s *Server) postPrefetch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
-	s.prefetch.EnqueuePlatform(uniq, platHint)
+	if err := s.prefetch.EnqueuePlatform(uniq, platHint); err != nil {
+		http.Error(w, "预取任务未保存，请稍后重试: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"enqueued": len(uniq),
 		"items":    uniq,
@@ -708,7 +808,13 @@ func (s *Server) postRestart(w http.ResponseWriter, _ *http.Request) {
 			s.log.Error("restart failed", zap.Error(err))
 			return
 		}
+		if err := s.prefetch.PrepareShutdown(); err != nil {
+			s.log.Error("restart: save pending work failed", zap.Error(err))
+			return
+		}
+		downloader.FlushDigests()
 		if err := reexec.Path(reexec.InstallPath(exe)); err != nil {
+			s.prefetch.ResumeAfterFailedRestart()
 			s.log.Error("restart failed", zap.Error(err))
 		}
 	}()

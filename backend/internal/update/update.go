@@ -90,8 +90,10 @@ type Checker struct {
 	cancelMu    sync.Mutex
 	applyCancel context.CancelFunc
 
-	// BeforeApply 在下载前调用（如清空调度/预取队列）；可选。
-	BeforeApply func()
+	// BeforeApply freezes pending work after verification, before replacing the executable.
+	BeforeApply func() error
+	// AfterRestartFailure restores in-memory work when replacement or re-exec fails.
+	AfterRestartFailure func()
 }
 
 func New(cfg *config.Manager, log *zap.Logger) *Checker {
@@ -351,6 +353,12 @@ func wrapPostDeadline(err error) error {
 // 调用前须已成功 TryBeginApply（持有 applyMu，且进度为 preparing）。
 func (c *Checker) Apply(ctx context.Context) (err error) {
 	defer c.applyMu.Unlock()
+	frozen := false
+	defer func() {
+		if frozen && c.AfterRestartFailure != nil {
+			c.AfterRestartFailure()
+		}
+	}()
 
 	applyCtx, cancel := context.WithCancel(ctx)
 	c.cancelMu.Lock()
@@ -382,10 +390,6 @@ func (c *Checker) Apply(ctx context.Context) (err error) {
 		}
 	}()
 
-	// TryBeginApply 已置 preparing；此处仅执行前置清理
-	if c.BeforeApply != nil {
-		c.BeforeApply()
-	}
 	if err := applyCtx.Err(); err != nil {
 		return err
 	}
@@ -464,6 +468,12 @@ func (c *Checker) Apply(ctx context.Context) (err error) {
 		return wrapPostDeadline(err)
 	}
 	c.setProgress(PhaseReplacing, asset.Size, asset.Size, "替换二进制", "")
+	if c.BeforeApply != nil {
+		if err := c.BeforeApply(); err != nil {
+			return fmt.Errorf("保存待恢复任务失败: %w", err)
+		}
+		frozen = true
+	}
 	if err := replaceExecutable(exe, tmpPath); err != nil {
 		return err
 	}
