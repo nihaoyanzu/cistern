@@ -17,10 +17,12 @@ export const useQueueStore = defineStore('queue', () => {
   const platform = ref('')
   const priority = ref('')
   let timer: number | undefined
+  let latestLoad = 0
 
   const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value) || 1))
 
   async function load(silent = false) {
+    const loadID = ++latestLoad
     if (!silent) loading.value = true
     try {
       const res = await api.getQueue({
@@ -30,6 +32,7 @@ export const useQueueStore = defineStore('queue', () => {
         platform: platform.value || undefined,
         priority: priority.value || undefined,
       })
+      if (loadID !== latestLoad) return
       tasks.value = res.tasks || []
       total.value = res.total ?? tasks.value.length
       if (res.page && res.page > 0) page.value = res.page
@@ -41,7 +44,7 @@ export const useQueueStore = defineStore('queue', () => {
     } catch {
       // silent
     } finally {
-      if (!silent) loading.value = false
+      if (loadID === latestLoad) loading.value = false
     }
   }
 

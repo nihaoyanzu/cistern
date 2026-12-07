@@ -56,6 +56,8 @@ type PlatformDraft = {
 
 /** 切换模块时暂存各平台表单，避免丢失未保存编辑以外的已加载值 */
 const platformDrafts = reactive<Record<string, PlatformDraft>>({})
+const loadedDrafts = ref<Record<string, PlatformDraft>>({})
+const loadedPrefetch = ref({ artifact_mode: '', extra_wheel_tags: '', target_python: '', target_platforms: [] as string[] })
 
 const platformOptions = [
   { id: 'linux', labelKey: 'platform.platLinux' },
@@ -233,8 +235,15 @@ async function load() {
         d.fields.persistUpstreamToken,
       )
     }
+    loadedDrafts.value = Object.fromEntries(Object.entries(platformDrafts).map(([id, draft]) => [id, { ...draft }]))
     applyPlatformDraft(moduleId.value)
     applyPrefetchFromConfig(cfg.scheduler)
+    loadedPrefetch.value = {
+      artifact_mode: prefetchForm.artifact_mode,
+      extra_wheel_tags: prefetchForm.extra_wheel_tags,
+      target_python: prefetchForm.target_python,
+      target_platforms: [...prefetchForm.target_platforms],
+    }
     dirty.value = false
   } catch (e: any) {
     toast.err(e.message || t('platform.loadFailed'))
@@ -247,60 +256,38 @@ async function save() {
   saving.value = true
   try {
     snapshotCurrentPlatform()
-    const platforms: Record<string, PlatformConfig> = {}
-    const cfg = await api.getConfig()
+    const platformPatches: Record<string, Partial<PlatformDraft>> = {}
     for (const desc of MODULES) {
       const d = platformDrafts[desc.id]
-      if (!d) continue
-      const prev = cfg.platforms?.[desc.id]
-      const row: PlatformConfig = {
-        enabled: d.enabled,
-        upstream: d.upstream,
-        file_upstream: desc.fields.unifiedUpstream ? d.upstream : d.file_upstream,
-        // 统一上游且无第三字段时，默认 metadata 与 upstream 同步（Go SumDB 等）；
-        // Docker 等 syncMetadataWithUpstream=false 时保存空串，由后端自动发现 Auth。
-        metadata_upstream:
-          desc.fields.unifiedUpstream && desc.fields.thirdField === 'none'
-            ? desc.fields.syncMetadataWithUpstream === false
-              ? ''
-              : d.upstream
-            : d.metadata_upstream,
-        download: prev?.download || {
-          concurrency: 16,
-          chunk_size: 5242880,
-          min_size: 102400,
-        },
+      const baseline = loadedDrafts.value[desc.id]
+      if (!d || !baseline) continue
+      const patch: Partial<PlatformDraft> = {}
+      if (d.enabled !== baseline.enabled) patch.enabled = d.enabled
+      if (d.upstream !== baseline.upstream) patch.upstream = d.upstream
+      if (d.file_upstream !== baseline.file_upstream) patch.file_upstream = d.file_upstream
+      if (d.metadata_upstream !== baseline.metadata_upstream) patch.metadata_upstream = d.metadata_upstream
+      if (desc.fields.persistUpstreamToken && d.upstream_token !== baseline.upstream_token) patch.upstream_token = d.upstream_token
+      if (desc.fields.unifiedUpstream && patch.upstream !== undefined) {
+        patch.file_upstream = d.upstream
+        if (desc.fields.thirdField === 'none') {
+          patch.metadata_upstream = desc.fields.syncMetadataWithUpstream === false ? '' : d.upstream
+        }
       }
-      if (desc.fields.persistUpstreamToken) {
-        row.upstream_token = d.upstream_token || ''
-      }
-      platforms[desc.id] = row
+      if (Object.keys(patch).length) platformPatches[desc.id] = patch
     }
-
-    const prevSch = cfg.scheduler
-    const prevPf = prevSch?.prefetch
-    const platformsPayload = platforms
-    const schedulerPayload = {
-      prefetch: {
-        idle_quota_ratio: prevPf?.idle_quota_ratio ?? 0.3,
-        on_interactive: prevPf?.on_interactive || 'pause',
-        resume_on_idle: prevPf?.resume_on_idle !== false,
-        artifact_mode: prefetchForm.artifact_mode,
-        extra_wheel_tags: linesToList(prefetchForm.extra_wheel_tags),
-        target_python: linesToList(prefetchForm.target_python),
-        target_platforms: prefetchForm.target_platforms.length
-          ? [...prefetchForm.target_platforms]
-          : ['linux'],
-        target_platform: prefetchForm.target_platforms[0] || 'linux',
-      },
-      small_file_boost: prevSch?.small_file_boost || {
-        enabled: true,
-        max_size_kb: 512,
-      },
+    const artifactPatch: Record<string, unknown> = {}
+    if (prefetchForm.artifact_mode !== loadedPrefetch.value.artifact_mode) artifactPatch.artifact_mode = prefetchForm.artifact_mode
+    if (prefetchForm.extra_wheel_tags !== loadedPrefetch.value.extra_wheel_tags) artifactPatch.extra_wheel_tags = linesToList(prefetchForm.extra_wheel_tags)
+    if (prefetchForm.target_python !== loadedPrefetch.value.target_python) artifactPatch.target_python = linesToList(prefetchForm.target_python)
+    if (JSON.stringify(prefetchForm.target_platforms) !== JSON.stringify(loadedPrefetch.value.target_platforms)) {
+      artifactPatch.target_platforms = [...prefetchForm.target_platforms]
+      artifactPatch.target_platform = prefetchForm.target_platforms[0] || 'linux'
     }
-
-    await api.putConfig({ platforms: platformsPayload, scheduler: schedulerPayload })
+    if (Object.keys(platformPatches).length || Object.keys(artifactPatch).length) {
+      await api.putConfig({ platform_patches: platformPatches, prefetch_artifact_patch: artifactPatch })
+    }
     await modulesStore.refresh()
+    await load()
     dirty.value = false
     toast.ok(t('platform.saved'))
   } catch (e: any) {

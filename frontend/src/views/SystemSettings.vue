@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import ModalDialog from '@/components/ModalDialog.vue'
@@ -7,7 +7,8 @@ import PageHeader from '@/components/PageHeader.vue'
 import { api } from '@/api/client'
 import { useSessionStore } from '@/stores/session'
 import { useToastStore } from '@/stores/toast'
-import type { AppConfig, PlatformConfig } from '@/types/api'
+import type { AppConfig, PyPIVerifyReport } from '@/types/api'
+import { fmtBytes } from '@/lib/format'
 import { MODULES } from '@/modules/registry'
 
 const { t } = useI18n()
@@ -23,10 +24,21 @@ const showClearModal = ref(false)
 const showRestartModal = ref(false)
 const clearing = ref(false)
 const restarting = ref(false)
+const verifyReport = ref<PyPIVerifyReport | null>(null)
+const verifyLoading = ref(false)
+const verifyDeleting = ref(false)
+const verifyDeleteModal = ref(false)
+const verifySelected = ref<string[]>([])
+const verifySelectedMeta = ref<Record<string, { createdAt: string; size: number }>>({})
+const verifyPage = ref(1)
+const verifyPageSize = 50
+let verifyPoll: number | undefined
+let latestVerifyLoad = 0
+const verifyPageCount = computed(() => Math.max(1, Math.ceil((verifyReport.value?.issue_total || 0) / verifyPageSize)))
+const verifyVisible = computed(() => verifyReport.value?.items || [])
+const verifySuggested = computed(() => verifyVisible.value.filter((item) => item.recommended_delete))
+const verifySelectedBytes = computed(() => Object.values(verifySelectedMeta.value).reduce((sum, item) => sum + item.size, 0))
 const tab = ref<'network' | 'rate' | 'concurrency' | 'download' | 'cache' | 'account'>('network')
-
-/** 保存分片时回写全部平台；保留接入字段 */
-const platformsSnapshot = ref<Record<string, PlatformConfig>>({})
 
 const form = reactive({
   upstream_proxy: '',
@@ -88,6 +100,103 @@ function syncTabFromRoute() {
 function setTab(id: typeof tab.value) {
   tab.value = id
   router.replace({ query: { ...route.query, tab: id } })
+}
+
+async function loadVerifyReport() {
+  const loadID = ++latestVerifyLoad
+  try {
+    const report = await api.getPyPIVerify(verifyPage.value, verifyPageSize)
+    if (loadID !== latestVerifyLoad) return
+    verifyReport.value = report
+    if (verifyReport.value.state !== 'running') window.clearInterval(verifyPoll)
+  } catch (e: any) {
+    if (loadID !== latestVerifyLoad) return
+    window.clearInterval(verifyPoll)
+    toast.err(e.message || t('system.verifyFailed'))
+  }
+}
+
+function changeVerifyPage(page: number) {
+  verifyPage.value = Math.min(Math.max(1, page), verifyPageCount.value)
+  loadVerifyReport()
+}
+
+function clearVerifySelection() {
+  verifySelected.value = []
+  verifySelectedMeta.value = {}
+}
+
+function selectVerifySuggested() {
+  const keys = new Set(verifySelected.value)
+  const meta = { ...verifySelectedMeta.value }
+  for (const item of verifySuggested.value) {
+    keys.add(item.key)
+    meta[item.key] = { createdAt: item.created_at, size: item.size }
+  }
+  verifySelected.value = [...keys]
+  verifySelectedMeta.value = meta
+}
+
+function pollVerify() {
+  window.clearInterval(verifyPoll)
+  verifyPoll = window.setInterval(loadVerifyReport, 1500)
+}
+
+async function startVerify() {
+  verifyLoading.value = true
+  clearVerifySelection()
+  verifyPage.value = 1
+  try {
+    await api.startPyPIVerify()
+    await loadVerifyReport()
+    if (verifyReport.value?.state === 'running') pollVerify()
+  } catch (e: any) {
+    toast.err(e.message || t('system.verifyFailed'))
+  } finally {
+    verifyLoading.value = false
+  }
+}
+
+async function cancelVerify() {
+  try {
+    await api.cancelPyPIVerify()
+    await loadVerifyReport()
+  } catch (e: any) {
+    toast.err(e.message || t('system.verifyFailed'))
+  }
+}
+
+function toggleVerifyKey(item: PyPIVerifyReport['items'][number]) {
+  if (verifySelected.value.includes(item.key)) {
+    verifySelected.value = verifySelected.value.filter((key) => key !== item.key)
+    const meta = { ...verifySelectedMeta.value }
+    delete meta[item.key]
+    verifySelectedMeta.value = meta
+  } else {
+    verifySelected.value = [...verifySelected.value, item.key]
+    verifySelectedMeta.value = { ...verifySelectedMeta.value, [item.key]: { createdAt: item.created_at, size: item.size } }
+  }
+}
+
+async function deleteVerified() {
+  verifyDeleting.value = true
+  try {
+    let deleted = 0
+    for (let i = 0; i < verifySelected.value.length; i += 500) {
+      const keys = verifySelected.value.slice(i, i + 500)
+      const createdAt = Object.fromEntries(keys.map((key) => [key, verifySelectedMeta.value[key]?.createdAt]).filter((pair) => pair[1]))
+      const result = await api.deletePackageEntries(keys, createdAt)
+      deleted += result.deleted
+    }
+    toast.ok(t('packages.deletedCount', { n: deleted }))
+    clearVerifySelection()
+    verifyDeleteModal.value = false
+    await startVerify()
+  } catch (e: any) {
+    toast.err(e.message || t('packages.deleteFailed'))
+  } finally {
+    verifyDeleting.value = false
+  }
 }
 
 watch(() => route.query.tab, syncTabFromRoute)
@@ -175,7 +284,6 @@ async function load() {
   loading.value = true
   try {
     const cfg: AppConfig = await api.getConfig()
-    platformsSnapshot.value = { ...(cfg.platforms || {}) }
 
     form.upstream_proxy = cfg.server?.upstream_proxy || ''
     const rl = cfg.rate_limit
@@ -237,31 +345,10 @@ async function save() {
         chunk_size: form.chunk_size,
         min_size: form.min_size,
       }
-      const platforms: Record<string, PlatformConfig> = { ...platformsSnapshot.value }
-      for (const desc of MODULES) {
-        const prev = platforms[desc.id]
-        platforms[desc.id] = {
-          enabled: prev?.enabled ?? true,
-          upstream: prev?.upstream || desc.defaults.upstream,
-          file_upstream: prev?.file_upstream || prev?.upstream || desc.defaults.file_upstream,
-          metadata_upstream: prev?.metadata_upstream ?? desc.defaults.metadata_upstream,
-          upstream_token: prev?.upstream_token,
-          download: { ...download },
-        }
-      }
-      for (const id of Object.keys(platforms)) {
-        if (MODULES.some((d) => d.id === id)) continue
-        const prev = platforms[id]
-        platforms[id] = {
-          ...prev,
-          download: { ...download },
-        }
-      }
-      await api.putConfig({ platforms })
-      platformsSnapshot.value = platforms
+      await api.putConfig({ download })
     } else if (tab.value === 'cache') {
       await api.putConfig({
-        cache: {
+        cache_patch: {
           max_size_gb: form.max_size_gb,
           index_ttl_seconds: form.index_ttl_seconds,
           package_ttl_seconds: form.package_ttl_seconds,
@@ -290,13 +377,16 @@ async function clearCache() {
   }
 }
 
-async function waitForHealth(timeoutMs = 120_000): Promise<boolean> {
+async function waitForHealth(previousInstance: string, timeoutMs = 120_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1500))
     try {
       const res = await fetch('/health', { cache: 'no-store' })
-      if (res.ok) return true
+      if (res.ok) {
+        const health = await res.json() as { instance_id?: string }
+        if (health.instance_id && health.instance_id !== previousInstance) return true
+      }
     } catch {
       /* 重启中 */
     }
@@ -308,9 +398,13 @@ async function restartService() {
   restarting.value = true
   showRestartModal.value = false
   try {
+    const beforeResponse = await fetch('/health', { cache: 'no-store' })
+    if (!beforeResponse.ok) throw new Error(t('platform.restartFailed'))
+    const before = await beforeResponse.json() as { instance_id?: string }
+    if (!before.instance_id) throw new Error(t('platform.restartFailed'))
     await api.restartService()
     toast.ok(t('platform.restarting'))
-    const ok = await waitForHealth()
+    const ok = await waitForHealth(before.instance_id)
     if (ok) toast.ok(t('platform.restartOk'))
     else toast.err(t('platform.restartFailed'))
   } catch (e: any) {
@@ -357,7 +451,11 @@ async function logout() {
 onMounted(() => {
   syncTabFromRoute()
   load()
+  loadVerifyReport().then(() => {
+    if (verifyReport.value?.state === 'running') pollVerify()
+  })
 })
+onUnmounted(() => window.clearInterval(verifyPoll))
 </script>
 
 <template>
@@ -620,6 +718,48 @@ onMounted(() => {
           <p class="mt-1 text-xs text-muted">{{ t('platform.packageTTLHint') }}</p>
         </div>
       </div>
+      <div class="border-t border-line pt-5" @input.stop @change.stop>
+        <h3 class="ui-section-title">{{ t('system.verifyTitle') }}</h3>
+        <p class="mb-3 text-xs text-muted">{{ t('system.verifyHint') }}</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="ui-btn" :disabled="verifyLoading || verifyReport?.state === 'running'" @click="startVerify">{{ t('system.verifyStart') }}</button>
+          <button v-if="verifyReport?.state === 'running'" class="ui-btn" @click="cancelVerify">{{ t('system.verifyCancel') }}</button>
+          <span v-if="verifyReport && verifyReport.state !== 'idle'" class="text-xs text-muted">
+            {{ t('system.verifyProgress', { scanned: verifyReport.scanned, total: verifyReport.total }) }} · {{ t('system.verifyState.' + verifyReport.state) }}
+          </span>
+        </div>
+        <div v-if="verifyReport?.state === 'completed'" class="mt-4">
+          <div class="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+            <span>{{ t('system.verifyIssueCount', { n: verifyReport.issue_total }) }}</span>
+            <span>{{ t('system.verifyRecoverable', { size: fmtBytes(verifyReport.recoverable_bytes) }) }}</span>
+            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifySuggested.length" @click="selectVerifySuggested">{{ t('system.verifySelectSuggestedPage') }}</button>
+            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifySelected.length" @click="clearVerifySelection">{{ t('system.verifyClearSelection') }}</button>
+            <button class="ui-btn-danger !px-2 !py-1 text-xs" :disabled="!verifySelected.length || verifyDeleting" @click="verifyDeleteModal = true">{{ t('packages.deleteSelected') }} ({{ verifySelected.length }})</button>
+          </div>
+          <div v-if="verifyReport.issue_total" class="max-h-80 overflow-auto rounded-md border border-line">
+            <table class="ui-table w-full">
+              <thead><tr><th></th><th>{{ t('packages.fileName') }}</th><th>{{ t('system.verifyStatus') }}</th><th>{{ t('packages.size') }}</th></tr></thead>
+              <tbody>
+                <tr v-for="item in verifyVisible" :key="item.key">
+                  <td><input type="checkbox" class="accent-accent" :checked="verifySelected.includes(item.key)" :aria-label="t('packages.selectFile', { name: item.filename })" @change="toggleVerifyKey(item)" /></td>
+                  <td class="max-w-[340px]">
+                    <div class="truncate font-mono text-xs" :title="item.source_url">{{ item.filename }}</div>
+                    <div class="truncate text-xs text-muted" :title="item.source_url">{{ item.source_url }}</div>
+                  </td>
+                  <td class="text-xs" :title="[item.expected_sha256 && 'expected: ' + item.expected_sha256, item.actual_sha256 && 'actual: ' + item.actual_sha256, item.error].filter(Boolean).join('\n')">{{ t('system.verifyStatuses.' + item.status) }}<span v-if="item.content_conflict" class="text-danger"> · {{ t('system.verifyContentConflict') }}</span></td>
+                  <td class="whitespace-nowrap text-xs">{{ fmtBytes(item.size) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="text-xs text-muted">{{ t('system.verifyNoIssues') }}</p>
+          <div v-if="verifyPageCount > 1" class="mt-2 flex items-center gap-2 text-xs">
+            <button class="ui-btn !px-2 !py-1" :disabled="verifyPage <= 1" @click="changeVerifyPage(verifyPage - 1)">‹</button>
+            <span>{{ verifyPage }} / {{ verifyPageCount }}</span>
+            <button class="ui-btn !px-2 !py-1" :disabled="verifyPage >= verifyPageCount" @click="changeVerifyPage(verifyPage + 1)">›</button>
+          </div>
+        </div>
+      </div>
       <div class="border-t border-danger/20 pt-5">
         <h3 class="mb-4 text-sm font-medium text-danger">{{ t('platform.dangerZone') }}</h3>
         <div class="grid gap-4 sm:grid-cols-2">
@@ -684,6 +824,14 @@ onMounted(() => {
       danger
       @cancel="showClearModal = false"
       @confirm="clearCache"
+    />
+    <ModalDialog
+      v-model:visible="verifyDeleteModal"
+      :title="t('packages.deleteSelected')"
+      :description="t('system.verifyDeleteConfirm', { n: verifySelected.length, size: fmtBytes(verifySelectedBytes) })"
+      danger
+      @cancel="verifyDeleteModal = false"
+      @confirm="deleteVerified"
     />
     <ModalDialog
       v-model:visible="showRestartModal"

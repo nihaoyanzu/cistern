@@ -153,6 +153,34 @@ export interface PackageFile {
   last_access: string
 }
 
+export interface PyPIVerifyItem {
+  key: string
+  created_at: string
+  filename: string
+  source_url: string
+  size: number
+  expected_sha256?: string
+  actual_sha256?: string
+  status: 'valid' | 'invalid' | 'unverified' | 'missing' | 'duplicate' | 'reference_conflict' | 'cancelled'
+  duplicate_of?: string
+  content_conflict?: boolean
+  recommended_delete?: boolean
+  error?: string
+}
+
+export interface PyPIVerifyReport {
+  state: 'idle' | 'running' | 'completed' | 'cancelled'
+  started_at?: string
+  finished_at?: string
+  total: number
+  scanned: number
+  issue_total: number
+  page: number
+  page_size: number
+  recoverable_bytes: number
+  items: PyPIVerifyItem[]
+}
+
 export interface UpstreamInfo {
   versions: string[]
 }

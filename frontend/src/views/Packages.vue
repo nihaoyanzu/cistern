@@ -25,7 +25,8 @@ const q = ref('')
 const showDeleteModal = ref(false)
 const showHFPicker = ref(false)
 const hfRepo = ref('')
-const pendingDeleteKey = ref('')
+const selectedFileKeys = ref<string[]>([])
+const pendingDeleteKeys = ref<string[]>([])
 const packages = ref<PackageSummary[]>([])
 const matchTotal = ref(0)
 const listPage = ref(1)
@@ -208,6 +209,21 @@ const filteredFiles = computed(() => {
   if (!typ) return files.value
   return files.value.filter((f) => String(f.type || f.kind || '') === typ)
 })
+const selectedFileCount = computed(() => selectedFileKeys.value.length)
+const allPageFilesSelected = computed(() => fileSlice.value.length > 0 && fileSlice.value.every((f) => selectedFileKeys.value.includes(f.key)))
+function togglePageFiles() {
+  const keys = new Set(selectedFileKeys.value)
+  for (const file of fileSlice.value) {
+    if (allPageFilesSelected.value) keys.delete(file.key)
+    else keys.add(file.key)
+  }
+  selectedFileKeys.value = [...keys]
+}
+function toggleFile(key: string) {
+  selectedFileKeys.value = selectedFileKeys.value.includes(key)
+    ? selectedFileKeys.value.filter((item) => item !== key)
+    : [...selectedFileKeys.value, key]
+}
 const {
   page: filePage,
   size: fileSize,
@@ -236,6 +252,7 @@ const {
 
 async function openPackage(name: string) {
   selected.value = name
+  selectedFileKeys.value = []
   detailLoading.value = true
   fileTypeFilter.value = ''
   resetFiles()
@@ -254,21 +271,31 @@ async function openPackage(name: string) {
 }
 
 function requestRemoveEntry(key: string) {
-  pendingDeleteKey.value = key
+  pendingDeleteKeys.value = [key]
+  showDeleteModal.value = true
+}
+
+function requestRemoveSelected() {
+  if (!selectedFileKeys.value.length) return
+  pendingDeleteKeys.value = [...selectedFileKeys.value]
   showDeleteModal.value = true
 }
 
 async function confirmDelete() {
   try {
-    await api.deletePackageEntry(pendingDeleteKey.value)
-    toast.ok(t('packages.deleted'))
+    let deleted = 0
+    for (let i = 0; i < pendingDeleteKeys.value.length; i += 500) {
+      const result = await api.deletePackageEntries(pendingDeleteKeys.value.slice(i, i + 500))
+      deleted += result.deleted
+    }
+    toast.ok(t('packages.deletedCount', { n: deleted }))
     await loadList()
     if (selected.value) await openPackage(selected.value)
   } catch (e: any) {
     toast.err(e.message || t('packages.deleteFailed'))
   } finally {
     showDeleteModal.value = false
-    pendingDeleteKey.value = ''
+    pendingDeleteKeys.value = []
   }
 }
 
@@ -452,11 +479,18 @@ onUnmounted(() => {
           </div>
 
           <div>
-            <h3 class="ui-section-title">{{ t('packages.localFiles') }}</h3>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3 class="ui-section-title !mb-0">{{ t('packages.localFiles') }}</h3>
+              <div class="flex items-center gap-2">
+                <span v-if="selectedFileCount" class="text-xs text-muted">{{ t('packages.selectedCount', { n: selectedFileCount }) }}</span>
+                <button v-if="selectedFileCount" class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestRemoveSelected">{{ t('packages.deleteSelected') }}</button>
+              </div>
+            </div>
             <div class="overflow-x-auto">
               <table v-if="files.length" class="ui-table">
                 <thead>
                   <tr>
+                    <th><input type="checkbox" class="accent-accent" :checked="allPageFilesSelected" :aria-label="t('packages.selectPage')" @change="togglePageFiles" /></th>
                     <th>
                       <TableHeaderFilter
                         v-model="fileTypeFilter"
@@ -474,6 +508,7 @@ onUnmounted(() => {
                 </thead>
                 <tbody v-if="fileSlice.length">
                   <tr v-for="f in fileSlice" :key="f.key">
+                    <td><input type="checkbox" class="accent-accent" :checked="selectedFileKeys.includes(f.key)" :aria-label="t('packages.selectFile', { name: f.filename || f.key })" @change="toggleFile(f.key)" /></td>
                     <td><span class="ui-badge-muted">{{ f.type || f.kind }}</span></td>
                     <td class="font-mono text-xs">{{ f.version || '-' }}</td>
                     <td class="max-w-[280px]">
@@ -512,7 +547,7 @@ onUnmounted(() => {
     <ModalDialog
       v-model:visible="showDeleteModal"
       :title="t('common.delete')"
-      :description="t('packages.deleteConfirm')"
+      :description="pendingDeleteKeys.length > 1 ? t('packages.deleteManyConfirm', { n: pendingDeleteKeys.length }) : t('packages.deleteConfirm')"
       :confirm-text="t('common.delete')"
       danger
       @confirm="confirmDelete"
