@@ -140,6 +140,8 @@ export interface PackageListResponse {
   catalog_ready: boolean
   catalog_refreshing: boolean
   catalog_error: string
+  catalog_pull_done?: number
+  catalog_pull_total?: number
 }
 
 export interface PackageFile {

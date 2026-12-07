@@ -506,8 +506,12 @@ onUnmounted(() => window.clearInterval(verifyPoll))
     >
       <form class="grid gap-4 sm:grid-cols-2" autocomplete="off" @submit.prevent>
         <div class="sm:col-span-2">
-          <label class="flex items-center gap-2 text-sm">
-            <input v-model="form.upstream_proxy_enabled" type="checkbox" class="accent-accent" />
+          <label class="flex items-center gap-3 text-sm font-medium text-fg">
+            <span class="ui-switch">
+              <input v-model="form.upstream_proxy_enabled" type="checkbox" />
+              <span class="ui-switch-track" aria-hidden="true" />
+              <span class="ui-switch-thumb" aria-hidden="true" />
+            </span>
             {{ t('system.upstreamProxyEnabled') }}
           </label>
           <p class="mt-1 text-xs text-slate-500">{{ t('system.upstreamProxyHint') }}</p>

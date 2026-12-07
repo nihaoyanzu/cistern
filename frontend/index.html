@@ -6,8 +6,26 @@
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#14222b" />
+    <meta name="theme-color" content="#f3f7fa" />
     <title>Cistern</title>
+    <script>
+      // 首屏前置避免暗色闪一下：默认亮色，仅尊重用户显式保存的选择
+      ;(function () {
+        var mode = 'light'
+        try {
+          var saved = localStorage.getItem('cistern_theme')
+          if (saved === 'dark' || saved === 'light' || saved === 'system') mode = saved
+        } catch (e) {}
+        if (mode === 'system') {
+          mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        var root = document.documentElement
+        root.classList.add(mode)
+        root.style.colorScheme = mode
+        var meta = document.querySelector('meta[name="theme-color"]')
+        if (meta) meta.setAttribute('content', mode === 'dark' ? '#14222b' : '#f3f7fa')
+      })()
+    </script>
   </head>
   <body>
     <div id="app"></div>

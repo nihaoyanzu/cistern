@@ -35,6 +35,8 @@ const catalogSize = ref(0)
 const catalogReady = ref(false)
 const catalogRefreshing = ref(false)
 const catalogError = ref('')
+const catalogPullDone = ref(0)
+const catalogPullTotal = ref(0)
 const selected = ref('')
 const detail = ref<PackageDetail | null>(null)
 const showUpstream = ref(true)
@@ -70,6 +72,18 @@ const searchPlaceholder = computed(() =>
 
 const listPageCount = computed(() => Math.max(1, Math.ceil(matchTotal.value / listSize.value) || 1))
 
+const pullProgress = computed(() => {
+  if (!catalogRefreshing.value) return ''
+  const done = catalogPullDone.value
+  const total = catalogPullTotal.value
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((done / total) * 100))
+    return `${fmtBytes(done)} / ${fmtBytes(total)}（${pct}%）`
+  }
+  if (done > 0) return fmtBytes(done)
+  return ''
+})
+
 const catalogHint = computed(() => {
   if (isLocalMode.value) {
     if (matchTotal.value > 0) return t('packages.packagesCount', { n: matchTotal.value })
@@ -78,7 +92,10 @@ const catalogHint = computed(() => {
   if (catalogRefreshing.value && catalogSize.value > 0) {
     return t('packages.updating') + ` ${catalogSize.value}`
   }
-  if (catalogRefreshing.value) return t('packages.indexPulling')
+  if (catalogRefreshing.value) {
+    const progress = pullProgress.value
+    return progress ? t('packages.indexPullingProgress', { progress }) : t('packages.indexPulling')
+  }
   // 无关键字时 total 是本地缓存包数；有关键字时 catalog_size 是全站目录规模
   if (!q.value.trim() && matchTotal.value > 0) {
     return t('packages.localCachedCount', { n: matchTotal.value })
@@ -131,11 +148,15 @@ function applyCatalogMeta(res: {
   catalog_ready?: boolean
   catalog_refreshing?: boolean
   catalog_error?: string
+  catalog_pull_done?: number
+  catalog_pull_total?: number
 }) {
   catalogSize.value = res.catalog_size || 0
   catalogReady.value = !!res.catalog_ready
   catalogRefreshing.value = !!res.catalog_refreshing
   catalogError.value = res.catalog_error || ''
+  catalogPullDone.value = res.catalog_pull_done || 0
+  catalogPullTotal.value = res.catalog_pull_total || 0
 }
 
 function syncCatalogPoll() {
@@ -154,7 +175,11 @@ function syncModuleFromRoute() {
   }
 }
 
+let listSeq = 0
+
 async function loadList(silent = false) {
+  // 输入防抖 + 目录轮询下响应可能乱序返回，用序号丢弃过期结果
+  const seq = ++listSeq
   const query = q.value.trim()
   if (!silent) loading.value = true
   try {
@@ -164,6 +189,7 @@ async function loadList(silent = false) {
       page_size: listSize.value,
       platform: moduleId.value,
     })
+    if (seq !== listSeq) return
     packages.value = res.packages || []
     matchTotal.value = res.total || 0
     if (res.page && res.page > 0) listPage.value = res.page
@@ -178,9 +204,9 @@ async function loadList(silent = false) {
     }
     syncCatalogPoll()
   } catch (e: any) {
-    if (!silent) toast.err(e.message || t('packages.searchFailed'))
+    if (seq === listSeq && !silent) toast.err(e.message || t('packages.searchFailed'))
   } finally {
-    loading.value = false
+    if (seq === listSeq) loading.value = false
   }
 }
 
@@ -428,8 +454,9 @@ onUnmounted(() => {
             v-if="moduleId === 'huggingface' && selected"
             type="button"
             class="ui-btn !px-2 !py-1 text-xs"
+            :title="t('packages.onlineDownloadHint')"
             @click="hfRepo = selected; showHFPicker = true"
-          >{{ t('common.download') }}</button>
+          >{{ t('packages.onlineDownload') }}</button>
           <label v-if="!isLocalMode" class="flex items-center gap-2 text-xs text-muted">
             <input v-model="showUpstream" type="checkbox" class="accent-accent" />
             {{ t('packages.upstreamVersions') }}
@@ -519,7 +546,7 @@ onUnmounted(() => {
                     <td class="whitespace-nowrap font-mono text-xs">{{ fmtBytes(f.size || 0) }}</td>
                     <td class="whitespace-nowrap text-xs text-muted">{{ fmtTime(f.last_access) }}</td>
                     <td>
-                      <button class="ui-btn !px-2 !py-1 text-xs mr-1" @click="api.downloadCached(f.key, f.filename).catch(e => toast.err(e.message))">{{ t('common.download') }}</button>
+                      <button class="ui-btn !px-2 !py-1 text-xs mr-1" :title="t('packages.downloadFromCacheHint')" @click="api.downloadCached(f.key, f.filename).catch(e => toast.err(e.message))">{{ t('packages.downloadFromCache') }}</button>
                       <button class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestRemoveEntry(f.key)">
                         {{ t('common.delete') }}
                       </button>
