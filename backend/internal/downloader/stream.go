@@ -335,23 +335,12 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 	// 流式路径已用 streamHash 校验过时跳过 verifyAndRemember，避免大文件客户端下完后还卡数十分钟才 Put
 	if !digestTrusted {
 		if err := verifyAndRemember(tmp, opt); err != nil {
-			// 已向客户端写出正文：非 docker 可降级无摘要入库；docker blob 禁止无 digest HIT
-			if headerWritten && opt.Platform != "docker" {
-				if e.log != nil {
-					e.log.Warn("stream digest verify failed after client write; caching without digest",
-						zap.String("url", opt.metaSource()),
-						zap.Error(err),
-					)
-				}
-				digest = ""
-			} else {
-				if headerWritten {
-					abortHTTPBody(w)
-				}
-				_ = os.Remove(tmp)
-				cleanupTmp = true
-				return nil, ct, written, err
+			if headerWritten {
+				abortHTTPBody(w)
 			}
+			_ = os.Remove(tmp)
+			cleanupTmp = true
+			return nil, ct, written, err
 		} else if strings.TrimSpace(digest) != "" {
 			digestTrusted = true
 		}

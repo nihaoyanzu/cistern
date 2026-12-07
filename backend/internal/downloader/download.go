@@ -62,7 +62,7 @@ func (e *Engine) download(ctx context.Context, opt Options) (*Result, error) {
 }
 
 func (e *Engine) wipePartial(opt Options) {
-	_ = e.cache.ClearChunks(opt.URL)
+	_ = e.cache.ClearChunks(opt.metaSource())
 	_ = os.Remove(e.cache.TempPath(opt.CacheKey))
 	_ = os.Remove(e.cache.TempPath(opt.CacheKey + ".serial"))
 }

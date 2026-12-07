@@ -29,9 +29,9 @@ func TestCachedMatchesDigestSupportsSHA256AndSRI(t *testing.T) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	entry := &cache.Entry{FilePath: path}
 	sha256sum := sha256.Sum256(data)
 	sha512sum := sha512.Sum512(data)
+	entry := &cache.Entry{FilePath: path, Digest: hex.EncodeToString(sha256sum[:])}
 	for _, expected := range []string{
 		hex.EncodeToString(sha256sum[:]),
 		"sha256-" + base64.StdEncoding.EncodeToString(sha256sum[:]),
