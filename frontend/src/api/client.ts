@@ -7,6 +7,7 @@ import type {
   PackageDetail,
   PackageListResponse,
   PrefetchResponse,
+  PyPIVerifyKeys,
   PyPIVerifyReport,
   QueueResponse,
   SystemStats,
@@ -125,8 +126,14 @@ export const api = {
   },
   clearCache: () => request<void>('/api/v1/cache', { method: 'DELETE' }),
   getPyPIVerify: (page = 1, pageSize = 50) => request<PyPIVerifyReport>(`/api/v1/cache/pypi/verify?page=${page}&page_size=${pageSize}&issues=1`),
+  getPyPIVerifyKeys: (suggested = false) => request<PyPIVerifyKeys>(`/api/v1/cache/pypi/verify/keys${suggested ? '?suggested=1' : ''}`),
   startPyPIVerify: () => request<{ started: boolean; total: number }>('/api/v1/cache/pypi/verify', { method: 'POST' }),
   cancelPyPIVerify: () => request<{ cancelled: boolean }>('/api/v1/cache/pypi/verify', { method: 'DELETE' }),
+  deletePackages: (platform: string, names: string[]) =>
+    request<{ deleted: number; missing: number; packages: number }>('/api/v1/packages/delete', {
+      method: 'POST',
+      body: JSON.stringify({ platform, names }),
+    }),
   deletePackageEntries: (keys: string[], createdAt?: Record<string, string>) =>
     request<{ deleted: number; missing: number }>('/api/v1/packages/entries/delete', {
       method: 'POST',

@@ -82,6 +82,34 @@ func (s *Server) getPyPIVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
+// getPyPIVerifyKeys 返回所有问题条目（或仅建议删除的）key，供前端「全选所有问题」。
+// 报告可能有上千条，逐页拉完整报告只为拼 key 太浪费；这里只回 key/大小/创建时间。
+func (s *Server) getPyPIVerifyKeys(w http.ResponseWriter, r *http.Request) {
+	suggested := r.URL.Query().Get("suggested") == "1"
+	s.verifyMu.RLock()
+	state := s.verifyReport.State
+	items := make([]pypiVerifyItem, 0, s.verifyReport.IssueTotal)
+	for _, item := range s.verifyReport.Items {
+		if item.Status == "valid" {
+			continue
+		}
+		if suggested && !item.RecommendedDelete {
+			continue
+		}
+		items = append(items, pypiVerifyItem{
+			Key:               item.Key,
+			CreatedAt:         item.CreatedAt,
+			Size:              item.Size,
+			RecommendedDelete: item.RecommendedDelete,
+		})
+	}
+	s.verifyMu.RUnlock()
+	if state == "" {
+		state = "idle"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": state, "keys": items, "total": len(items)})
+}
+
 func (s *Server) startPyPIVerify(w http.ResponseWriter, _ *http.Request) {
 	s.verifyMu.Lock()
 	if s.verifyReport.State == "running" {
@@ -301,6 +329,7 @@ func (s *Server) deletePackageEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	seen := map[string]struct{}{}
 	deleted, missing := 0, 0
+	removedKeys := make([]string, 0, len(req.Keys))
 	for _, raw := range req.Keys {
 		key := strings.TrimSpace(raw)
 		if key == "" {
@@ -310,33 +339,77 @@ func (s *Server) deletePackageEntries(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[key] = struct{}{}
-		entry, ok := s.cache.GetRaw(key)
-		if !ok {
-			missing++
-			continue
-		}
-		if s.prefetch != nil {
-			s.prefetch.Cancel(entry.SourceURL)
-		}
-		if s.dl != nil {
-			s.dl.CancelInFlight(key)
-		}
-		var err error
-		if createdAt, checked := req.CreatedAt[key]; checked {
-			var removed bool
-			removed, err = s.cache.DeleteIfCreatedAt(key, createdAt)
-			if !removed && err == nil {
-				missing++
-				continue
-			}
-		} else {
-			err = s.cache.DeleteRequested(key)
-		}
+		removed, err := s.dropCacheEntry(key, req.CreatedAt[key])
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if !removed {
+			missing++
+			continue
+		}
+		removedKeys = append(removedKeys, key)
 		deleted++
 	}
+	s.pruneVerifyReport(removedKeys)
 	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted, "missing": missing})
+}
+
+// pruneVerifyReport 把已删除的 cache key 从上次校验结果里摘掉，
+// 这样前端删完只需刷新当前页，不必为了一个文件重跑整库哈希校验。
+func (s *Server) pruneVerifyReport(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	gone := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		gone[key] = struct{}{}
+	}
+	s.verifyMu.Lock()
+	defer s.verifyMu.Unlock()
+	items := s.verifyReport.Items
+	if len(items) == 0 {
+		return
+	}
+	kept := make([]pypiVerifyItem, 0, len(items))
+	var recoverable int64
+	issueTotal := 0
+	for _, item := range items {
+		if _, drop := gone[item.Key]; drop {
+			continue
+		}
+		kept = append(kept, item)
+		if item.Status != "valid" {
+			issueTotal++
+		}
+		if item.RecommendedDelete && item.Status != "missing" {
+			recoverable += item.Size
+		}
+	}
+	s.verifyReport.Items = kept
+	s.verifyReport.IssueTotal = issueTotal
+	s.verifyReport.Recoverable = recoverable
+}
+
+// dropCacheEntry 删除单条缓存，并取消指向同一 URL 的在途下载 / 预取任务。
+// createdAt 非零时做「创建时间未变才删除」的乐观校验，避免删掉刚被替换的新条目。
+func (s *Server) dropCacheEntry(key string, createdAt time.Time) (bool, error) {
+	entry, ok := s.cache.GetRaw(key)
+	if !ok {
+		return false, nil
+	}
+	if s.prefetch != nil {
+		s.prefetch.Cancel(entry.SourceURL)
+	}
+	if s.dl != nil {
+		s.dl.CancelInFlight(key)
+	}
+	if !createdAt.IsZero() {
+		removed, err := s.cache.DeleteIfCreatedAt(key, createdAt)
+		if err != nil {
+			return false, err
+		}
+		return removed, nil
+	}
+	return true, s.cache.DeleteRequested(key)
 }

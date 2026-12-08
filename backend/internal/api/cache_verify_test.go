@@ -111,6 +111,102 @@ func TestBulkDeleteRemovesMissingFileMetadata(t *testing.T) {
 	}
 }
 
+func TestPyPIVerifyKeysReturnsIssuesAndSuggested(t *testing.T) {
+	server := &Server{verifyReport: pypiVerifyReport{
+		State: "completed", IssueTotal: 3,
+		Items: []pypiVerifyItem{
+			{Key: "valid", Status: "valid"},
+			{Key: "bad", Status: "invalid", RecommendedDelete: true, Size: 10, CreatedAt: time.Unix(100, 0)},
+			{Key: "dup", Status: "duplicate", RecommendedDelete: true, Size: 20},
+			{Key: "plain", Status: "unverified", Size: 30},
+		},
+	}}
+	request := httptest.NewRequest("GET", "/api/v1/cache/pypi/verify/keys?suggested=1", nil)
+	response := httptest.NewRecorder()
+	server.getPyPIVerifyKeys(response, request)
+	if response.Code != 200 {
+		t.Fatalf("status %d: %s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		State string           `json:"state"`
+		Total int              `json:"total"`
+		Keys  []pypiVerifyItem `json:"keys"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.State != "completed" || payload.Total != 2 || len(payload.Keys) != 2 {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	if payload.Keys[0].Key != "bad" || payload.Keys[0].Size != 10 || payload.Keys[0].CreatedAt.Unix() != 100 {
+		t.Fatalf("key metadata lost: %+v", payload.Keys[0])
+	}
+	if payload.Keys[1].Key != "dup" {
+		t.Fatalf("unexpected key order: %+v", payload.Keys)
+	}
+}
+
+func TestDeletePackagesRemovesOnlySelectedPackage(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	put := func(key, sourceURL string) {
+		file := filepath.Join(t.TempDir(), "wheel.whl")
+		if err := os.WriteFile(file, []byte("wheel-"+key), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.Put(key, file, "application/octet-stream", 0, cache.Meta{SourceURL: sourceURL, Kind: "package"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a-1", "https://files.pythonhosted.org/packages/ab/cd/pkg_a-1.0-py3-none-any.whl")
+	put("a-idx", "https://pypi.org/simple/pkg-a/")
+	put("b-1", "https://files.pythonhosted.org/packages/ef/gh/pkg_b-2.0-py3-none-any.whl")
+
+	server := &Server{cache: manager}
+	request := httptest.NewRequest("POST", "/api/v1/packages/delete", bytes.NewBufferString(`{"platform":"pypi","names":["pkg-a"]}`))
+	response := httptest.NewRecorder()
+	server.deletePackages(response, request)
+	if response.Code != 200 {
+		t.Fatalf("status %d: %s", response.Code, response.Body.String())
+	}
+	var result struct {
+		Deleted int `json:"deleted"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Deleted != 2 {
+		t.Fatalf("deleted = %d, want 2", result.Deleted)
+	}
+	if _, ok := manager.GetRaw("a-1"); ok {
+		t.Fatal("selected package file was retained")
+	}
+	if _, ok := manager.GetRaw("a-idx"); ok {
+		t.Fatal("selected package index was retained")
+	}
+	if _, ok := manager.GetRaw("b-1"); !ok {
+		t.Fatal("unselected package file was deleted")
+	}
+}
+
+func TestDeletePackagesRejectsEmptySelection(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	server := &Server{cache: manager}
+	request := httptest.NewRequest("POST", "/api/v1/packages/delete", bytes.NewBufferString(`{"platform":"pypi","names":[]}`))
+	response := httptest.NewRecorder()
+	server.deletePackages(response, request)
+	if response.Code != 400 {
+		t.Fatalf("empty selection status = %d, want 400", response.Code)
+	}
+}
+
 func TestPyPIVerifyPagesIssuesWithoutSendingFullReport(t *testing.T) {
 	server := &Server{verifyReport: pypiVerifyReport{
 		State: "completed", IssueTotal: 3,

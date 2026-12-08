@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 import ModalDialog from '@/components/ModalDialog.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import { api } from '@/api/client'
+import { useSelection } from '@/composables/useSelection'
 import { useSessionStore } from '@/stores/session'
 import { useToastStore } from '@/stores/toast'
 import type { AppConfig, PyPIVerifyReport } from '@/types/api'
@@ -28,16 +29,23 @@ const verifyReport = ref<PyPIVerifyReport | null>(null)
 const verifyLoading = ref(false)
 const verifyDeleting = ref(false)
 const verifyDeleteModal = ref(false)
-const verifySelected = ref<string[]>([])
-const verifySelectedMeta = ref<Record<string, { createdAt: string; size: number }>>({})
+// 多选统一走 useSelection：支持整页、Shift 连选、跨页保留与「全选所有问题」
+const verifySel = useSelection()
+// 删除要带创建时间做乐观校验，勾选时顺手记下大小与创建时间
+const verifyMeta = ref<Record<string, { createdAt: string; size: number }>>({})
+// 待删除集合：批量删除取当前选择，单行删除只放这一条
+const verifyPending = ref<string[]>([])
 const verifyPage = ref(1)
 const verifyPageSize = 50
 let verifyPoll: number | undefined
 let latestVerifyLoad = 0
 const verifyPageCount = computed(() => Math.max(1, Math.ceil((verifyReport.value?.issue_total || 0) / verifyPageSize)))
 const verifyVisible = computed(() => verifyReport.value?.items || [])
+const verifyPageKeys = computed(() => verifyVisible.value.map((item) => item.key))
 const verifySuggested = computed(() => verifyVisible.value.filter((item) => item.recommended_delete))
-const verifySelectedBytes = computed(() => Object.values(verifySelectedMeta.value).reduce((sum, item) => sum + item.size, 0))
+const verifyPendingBytes = computed(() =>
+  verifyPending.value.reduce((sum, key) => sum + (verifyMeta.value[key]?.size || 0), 0),
+)
 const tab = ref<'network' | 'rate' | 'concurrency' | 'download' | 'cache' | 'account'>('network')
 
 const form = reactive({
@@ -109,6 +117,15 @@ async function loadVerifyReport() {
     const report = await api.getPyPIVerify(verifyPage.value, verifyPageSize)
     if (loadID !== latestVerifyLoad) return
     verifyReport.value = report
+    // 本页条目的创建时间/大小先记下来，Shift 连选与整页勾选也能带上乐观校验
+    rememberVerify(report.items)
+    // 删到当前页空了就退回最后一页
+    const lastPage = Math.max(1, Math.ceil((report.issue_total || 0) / verifyPageSize))
+    if (verifyPage.value > lastPage) {
+      verifyPage.value = lastPage
+      await loadVerifyReport()
+      return
+    }
     if (verifyReport.value.state !== 'running') window.clearInterval(verifyPoll)
   } catch (e: any) {
     if (loadID !== latestVerifyLoad) return
@@ -123,19 +140,31 @@ function changeVerifyPage(page: number) {
 }
 
 function clearVerifySelection() {
-  verifySelected.value = []
-  verifySelectedMeta.value = {}
+  verifySel.clear()
+  verifyMeta.value = {}
+}
+
+function rememberVerify(items: { key: string; created_at: string; size: number }[]) {
+  if (!items.length) return
+  const meta = { ...verifyMeta.value }
+  for (const item of items) meta[item.key] = { createdAt: item.created_at, size: item.size }
+  verifyMeta.value = meta
 }
 
 function selectVerifySuggested() {
-  const keys = new Set(verifySelected.value)
-  const meta = { ...verifySelectedMeta.value }
-  for (const item of verifySuggested.value) {
-    keys.add(item.key)
-    meta[item.key] = { createdAt: item.created_at, size: item.size }
+  rememberVerify(verifySuggested.value)
+  verifySel.addMany(verifySuggested.value.map((item) => item.key))
+}
+
+/** 跨页「全选建议清理项 / 全部问题」：只取 key，不逐页拉完整报告 */
+async function selectVerifyAll(suggested: boolean) {
+  try {
+    const res = await api.getPyPIVerifyKeys(suggested)
+    rememberVerify(res.keys.map((item) => ({ key: item.key, created_at: item.created_at, size: item.size })))
+    verifySel.addMany(res.keys.map((item) => item.key))
+  } catch (e: any) {
+    toast.err(e.message || t('system.verifyFailed'))
   }
-  verifySelected.value = [...keys]
-  verifySelectedMeta.value = meta
 }
 
 function pollVerify() {
@@ -167,32 +196,46 @@ async function cancelVerify() {
   }
 }
 
-function toggleVerifyKey(item: PyPIVerifyReport['items'][number]) {
-  if (verifySelected.value.includes(item.key)) {
-    verifySelected.value = verifySelected.value.filter((key) => key !== item.key)
-    const meta = { ...verifySelectedMeta.value }
-    delete meta[item.key]
-    verifySelectedMeta.value = meta
-  } else {
-    verifySelected.value = [...verifySelected.value, item.key]
-    verifySelectedMeta.value = { ...verifySelectedMeta.value, [item.key]: { createdAt: item.created_at, size: item.size } }
-  }
+function toggleVerifyKey(item: PyPIVerifyReport['items'][number], checked: boolean, ev?: MouseEvent) {
+  verifySel.toggle(item.key, checked, ev?.shiftKey ? verifyPageKeys.value : [])
+}
+
+function toggleVerifyPage(checked: boolean) {
+  verifySel.setAll(verifyPageKeys.value, checked)
+}
+
+function requestDeleteSelected() {
+  if (!verifySel.size.value) return
+  verifyPending.value = [...verifySel.keys.value]
+  verifyDeleteModal.value = true
+}
+
+function requestDeleteOne(item: PyPIVerifyReport['items'][number]) {
+  rememberVerify([item])
+  verifyPending.value = [item.key]
+  verifyDeleteModal.value = true
 }
 
 async function deleteVerified() {
+  const keys = verifyPending.value
+  if (!keys.length) return
   verifyDeleting.value = true
   try {
     let deleted = 0
-    for (let i = 0; i < verifySelected.value.length; i += 500) {
-      const keys = verifySelected.value.slice(i, i + 500)
-      const createdAt = Object.fromEntries(keys.map((key) => [key, verifySelectedMeta.value[key]?.createdAt]).filter((pair) => pair[1]))
-      const result = await api.deletePackageEntries(keys, createdAt)
+    for (let i = 0; i < keys.length; i += 500) {
+      const batch = keys.slice(i, i + 500)
+      const createdAt = Object.fromEntries(
+        batch.map((key) => [key, verifyMeta.value[key]?.createdAt]).filter((pair) => pair[1]),
+      )
+      const result = await api.deletePackageEntries(batch, createdAt as Record<string, string>)
       deleted += result.deleted
     }
     toast.ok(t('packages.deletedCount', { n: deleted }))
     clearVerifySelection()
+    verifyPending.value = []
     verifyDeleteModal.value = false
-    await startVerify()
+    // 后端已把这些 key 从校验结果里摘掉，刷新当前页即可，无需重跑整库哈希
+    await loadVerifyReport()
   } catch (e: any) {
     toast.err(e.message || t('packages.deleteFailed'))
   } finally {
@@ -747,21 +790,53 @@ onUnmounted(() => window.clearInterval(verifyPoll))
             <span>{{ t('system.verifyIssueCount', { n: verifyReport.issue_total }) }}</span>
             <span>{{ t('system.verifyRecoverable', { size: fmtBytes(verifyReport.recoverable_bytes) }) }}</span>
             <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifySuggested.length" @click="selectVerifySuggested">{{ t('system.verifySelectSuggestedPage') }}</button>
-            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifySelected.length" @click="clearVerifySelection">{{ t('system.verifyClearSelection') }}</button>
-            <button class="ui-btn-danger !px-2 !py-1 text-xs" :disabled="!verifySelected.length || verifyDeleting" @click="verifyDeleteModal = true">{{ t('packages.deleteSelected') }} ({{ verifySelected.length }})</button>
+            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifyReport.issue_total" @click="selectVerifyAll(true)">{{ t('system.verifySelectSuggestedAll') }}</button>
+            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifyReport.issue_total" @click="selectVerifyAll(false)">{{ t('system.verifySelectAllIssues') }}</button>
+            <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!verifySel.size.value" @click="clearVerifySelection">{{ t('system.verifyClearSelection') }}</button>
+            <button class="ui-btn-danger !px-2 !py-1 text-xs" :disabled="!verifySel.size.value || verifyDeleting" @click="requestDeleteSelected">{{ t('packages.deleteSelected') }} ({{ verifySel.size.value }})</button>
           </div>
           <div v-if="verifyReport.issue_total" class="max-h-80 overflow-auto rounded-md border border-line">
             <table class="ui-table w-full">
-              <thead><tr><th></th><th>{{ t('packages.fileName') }}</th><th>{{ t('system.verifyStatus') }}</th><th>{{ t('packages.size') }}</th></tr></thead>
+              <thead>
+                <tr>
+                  <th class="w-10">
+                    <input
+                      type="checkbox"
+                      class="accent-accent"
+                      :checked="verifySel.allSelected(verifyPageKeys)"
+                      :indeterminate.prop="verifySel.someSelected(verifyPageKeys)"
+                      :disabled="!verifyVisible.length"
+                      :aria-label="t('system.verifySelectPage')"
+                      :title="t('system.verifySelectPage')"
+                      @change="toggleVerifyPage(($event.target as HTMLInputElement).checked)"
+                    />
+                  </th>
+                  <th>{{ t('packages.fileName') }}</th>
+                  <th>{{ t('system.verifyStatus') }}</th>
+                  <th>{{ t('packages.size') }}</th>
+                  <th class="w-16 text-right">{{ t('common.action') }}</th>
+                </tr>
+              </thead>
               <tbody>
                 <tr v-for="item in verifyVisible" :key="item.key">
-                  <td><input type="checkbox" class="accent-accent" :checked="verifySelected.includes(item.key)" :aria-label="t('packages.selectFile', { name: item.filename })" @change="toggleVerifyKey(item)" /></td>
+                  <td>
+                    <input
+                      type="checkbox"
+                      class="accent-accent"
+                      :checked="verifySel.has(item.key)"
+                      :aria-label="t('packages.selectFile', { name: item.filename })"
+                      @click="toggleVerifyKey(item, ($event.target as HTMLInputElement).checked, $event as MouseEvent)"
+                    />
+                  </td>
                   <td class="max-w-[340px]">
                     <div class="truncate font-mono text-xs" :title="item.source_url">{{ item.filename }}</div>
                     <div class="truncate text-xs text-muted" :title="item.source_url">{{ item.source_url }}</div>
                   </td>
                   <td class="text-xs" :title="[item.expected_sha256 && 'expected: ' + item.expected_sha256, item.actual_sha256 && 'actual: ' + item.actual_sha256, item.error].filter(Boolean).join('\n')">{{ t('system.verifyStatuses.' + item.status) }}<span v-if="item.content_conflict" class="text-danger"> · {{ t('system.verifyContentConflict') }}</span></td>
                   <td class="whitespace-nowrap text-xs">{{ fmtBytes(item.size) }}</td>
+                  <td class="text-right">
+                    <button class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestDeleteOne(item)">{{ t('common.delete') }}</button>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -841,8 +916,8 @@ onUnmounted(() => window.clearInterval(verifyPoll))
     />
     <ModalDialog
       v-model:visible="verifyDeleteModal"
-      :title="t('packages.deleteSelected')"
-      :description="t('system.verifyDeleteConfirm', { n: verifySelected.length, size: fmtBytes(verifySelectedBytes) })"
+      :title="verifyPending.length > 1 ? t('packages.deleteSelected') : t('common.delete')"
+      :description="t('system.verifyDeleteConfirm', { n: verifyPending.length, size: fmtBytes(verifyPendingBytes) })"
       danger
       @cancel="verifyDeleteModal = false"
       @confirm="deleteVerified"

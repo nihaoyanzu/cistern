@@ -10,6 +10,7 @@ import HFFilePicker from '@/components/HFFilePicker.vue'
 import TableHeaderFilter, { type TableFilterOption } from '@/components/TableHeaderFilter.vue'
 import { api } from '@/api/client'
 import { usePagination } from '@/composables/usePagination'
+import { useSelection } from '@/composables/useSelection'
 import { fmtBytes, fmtTime } from '@/lib/format'
 import { useToastStore } from '@/stores/toast'
 import { isKnownModule, MODULE_BY_ID, MODULES } from '@/modules/registry'
@@ -25,7 +26,6 @@ const q = ref('')
 const showDeleteModal = ref(false)
 const showHFPicker = ref(false)
 const hfRepo = ref('')
-const selectedFileKeys = ref<string[]>([])
 const pendingDeleteKeys = ref<string[]>([])
 const packages = ref<PackageSummary[]>([])
 const matchTotal = ref(0)
@@ -246,20 +246,19 @@ const filteredFiles = computed(() => {
   if (!typ) return files.value
   return files.value.filter((f) => String(f.type || f.kind || '') === typ)
 })
-const selectedFileCount = computed(() => selectedFileKeys.value.length)
-const allPageFilesSelected = computed(() => fileSlice.value.length > 0 && fileSlice.value.every((f) => selectedFileKeys.value.includes(f.key)))
-function togglePageFiles() {
-  const keys = new Set(selectedFileKeys.value)
-  for (const file of fileSlice.value) {
-    if (allPageFilesSelected.value) keys.delete(file.key)
-    else keys.add(file.key)
-  }
-  selectedFileKeys.value = [...keys]
+const fileSel = useSelection()
+const filePageKeys = computed(() => fileSlice.value.map((f) => f.key))
+const selectedFileCount = computed(() => fileSel.size.value)
+const allPageFilesSelected = computed(() => fileSel.allSelected(filePageKeys.value))
+function togglePageFiles(checked: boolean) {
+  fileSel.setAll(filePageKeys.value, checked)
 }
-function toggleFile(key: string) {
-  selectedFileKeys.value = selectedFileKeys.value.includes(key)
-    ? selectedFileKeys.value.filter((item) => item !== key)
-    : [...selectedFileKeys.value, key]
+// 包详情一次返回该包全部文件（前端分页），所以「全选」可以直接覆盖所有页
+function selectAllFiles() {
+  fileSel.addMany(filteredFiles.value.map((f) => f.key))
+}
+function toggleFile(key: string, checked: boolean, ev?: MouseEvent) {
+  fileSel.toggle(key, checked, ev?.shiftKey ? filePageKeys.value : [])
 }
 const {
   page: filePage,
@@ -294,7 +293,7 @@ async function openPackage(name: string) {
   const seq = ++detailSeq
   const platform = moduleId.value
   selected.value = name
-  selectedFileKeys.value = []
+  fileSel.clear()
   detailLoading.value = true
   fileTypeFilter.value = ''
   resetFiles()
@@ -321,9 +320,50 @@ function requestRemoveEntry(key: string) {
 }
 
 function requestRemoveSelected() {
-  if (!selectedFileKeys.value.length) return
-  pendingDeleteKeys.value = [...selectedFileKeys.value]
+  if (!fileSel.size.value) return
+  pendingDeleteKeys.value = [...fileSel.keys.value]
   showDeleteModal.value = true
+}
+
+// 本地模式左侧包列表：整页勾选后按包名批量删除（后端按平台 + 包名匹配全部缓存）
+const pkgSel = useSelection()
+const pkgPageKeys = computed(() => packages.value.map((p) => p.name))
+const packageDeleteModal = ref(false)
+const packagePending = ref<string[]>([])
+
+function togglePackagePage(checked: boolean) {
+  pkgSel.setAll(pkgPageKeys.value, checked)
+}
+
+function requestRemovePackages() {
+  if (!pkgSel.size.value) return
+  packagePending.value = [...pkgSel.keys.value]
+  packageDeleteModal.value = true
+}
+
+async function confirmDeletePackages() {
+  const names = packagePending.value
+  if (!names.length) return
+  try {
+    let deleted = 0
+    for (let i = 0; i < names.length; i += 200) {
+      const res = await api.deletePackages(moduleId.value, names.slice(i, i + 200))
+      deleted += res.deleted
+    }
+    toast.ok(t('packages.deletedCount', { n: deleted }))
+    if (names.includes(selected.value)) {
+      selected.value = ''
+      detail.value = null
+    }
+    pkgSel.clear()
+    await loadList()
+    if (selected.value) await openPackage(selected.value)
+  } catch (e: any) {
+    toast.err(e.message || t('packages.deleteFailed'))
+  } finally {
+    packageDeleteModal.value = false
+    packagePending.value = []
+  }
 }
 
 async function confirmDelete() {
@@ -334,6 +374,7 @@ async function confirmDelete() {
       deleted += result.deleted
     }
     toast.ok(t('packages.deletedCount', { n: deleted }))
+    fileSel.clear()
     await loadList()
     if (selected.value) await openPackage(selected.value)
   } catch (e: any) {
@@ -380,6 +421,8 @@ watch(q, () => {
   window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => {
     listPage.value = 1
+    // 结果集变了，之前勾选的包可能已不在列表里，避免误删
+    pkgSel.clear()
     loadList()
   }, 280)
 })
@@ -395,6 +438,9 @@ watch(moduleId, () => {
   detail.value = null
   fileTypeFilter.value = ''
   listPage.value = 1
+  // 跨模块的勾选没有意义（删除是按平台 + 包名做的）
+  pkgSel.clear()
+  fileSel.clear()
   loadList()
 })
 watch(() => route.query.module, syncModuleFromRoute)
@@ -429,25 +475,58 @@ onUnmounted(() => {
     <div class="grid gap-4 lg:grid-cols-[minmax(280px,340px)_1fr]">
       <section class="ui-panel flex max-h-[75vh] flex-col overflow-hidden">
         <div class="ui-section-title shrink-0 border-b border-line px-4 py-2.5 !mb-0">{{ t('packages.results') }}</div>
+        <div
+          v-if="isLocalMode && packages.length"
+          class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted"
+        >
+          <label class="flex items-center gap-2">
+            <input
+              type="checkbox"
+              class="accent-accent"
+              :checked="pkgSel.allSelected(pkgPageKeys)"
+              :indeterminate.prop="pkgSel.someSelected(pkgPageKeys)"
+              :aria-label="t('packages.selectPagePackages')"
+              :title="t('packages.selectPagePackages')"
+              @change="togglePackagePage(($event.target as HTMLInputElement).checked)"
+            />
+            {{ t('packages.selectPagePackages') }}
+          </label>
+          <span v-if="pkgSel.size.value">{{ t('packages.selectedCount', { n: pkgSel.size.value }) }}</span>
+          <button v-if="pkgSel.size.value" class="ui-btn !px-2 !py-1 text-xs" @click="pkgSel.clear()">{{ t('system.verifyClearSelection') }}</button>
+          <button v-if="pkgSel.size.value" class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestRemovePackages">{{ t('packages.deleteSelected') }}</button>
+        </div>
         <div class="min-h-0 flex-1 overflow-y-auto">
-          <button
+          <div
             v-for="p in packages"
             :key="p.name"
-            class="flex w-full flex-col gap-1 border-b border-line/60 px-4 py-2.5 text-left transition hover:bg-panel-2/50"
+            class="flex items-stretch border-b border-line/60 transition hover:bg-panel-2/50"
             :class="selected === p.name ? 'bg-accent/10' : ''"
-            @click="openPackage(p.name)"
           >
-            <div class="flex items-center justify-between gap-2">
-              <span class="truncate font-medium text-fg" :title="p.name">{{ p.name }}</span>
-              <span v-if="p.cached" class="ui-badge-ok shrink-0">{{ p.file_count }}</span>
-              <span v-else-if="p.has_index" class="ui-badge shrink-0">{{ t('packages.versions') }}</span>
-              <span v-else class="shrink-0 text-xs text-muted">—</span>
-            </div>
-            <div v-if="p.cached" class="truncate text-xs text-muted">
-              {{ (p.versions || []).slice(0, 3).join(' · ') }}
-              <span v-if="(p.versions || []).length > 3"> …</span>
-            </div>
-          </button>
+            <input
+              v-if="isLocalMode"
+              type="checkbox"
+              class="accent-accent ml-3 mr-1 shrink-0 self-center"
+              :checked="pkgSel.has(p.name)"
+              :aria-label="t('packages.selectPackage', { name: p.name })"
+              @click.stop
+              @change="pkgSel.toggle(p.name, ($event.target as HTMLInputElement).checked)"
+            />
+            <button
+              class="flex w-full flex-col gap-1 px-4 py-2.5 text-left"
+              @click="openPackage(p.name)"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="truncate font-medium text-fg" :title="p.name">{{ p.name }}</span>
+                <span v-if="p.cached" class="ui-badge-ok shrink-0">{{ p.file_count }}</span>
+                <span v-else-if="p.has_index" class="ui-badge shrink-0">{{ t('packages.versions') }}</span>
+                <span v-else class="shrink-0 text-xs text-muted">—</span>
+              </div>
+              <div v-if="p.cached" class="truncate text-xs text-muted">
+                {{ (p.versions || []).slice(0, 3).join(' · ') }}
+                <span v-if="(p.versions || []).length > 3"> …</span>
+              </div>
+            </button>
+          </div>
           <EmptyState
             v-if="!packages.length"
             :title="emptyTitle"
@@ -527,8 +606,10 @@ onUnmounted(() => {
           <div>
             <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h3 class="ui-section-title !mb-0">{{ t('packages.localFiles') }}</h3>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <span v-if="selectedFileCount" class="text-xs text-muted">{{ t('packages.selectedCount', { n: selectedFileCount }) }}</span>
+                <button class="ui-btn !px-2 !py-1 text-xs" :disabled="!filteredFiles.length" @click="selectAllFiles">{{ t('packages.selectAllFiles') }}</button>
+                <button v-if="selectedFileCount" class="ui-btn !px-2 !py-1 text-xs" @click="fileSel.clear()">{{ t('system.verifyClearSelection') }}</button>
                 <button v-if="selectedFileCount" class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestRemoveSelected">{{ t('packages.deleteSelected') }}</button>
               </div>
             </div>
@@ -536,7 +617,7 @@ onUnmounted(() => {
               <table v-if="files.length" class="ui-table">
                 <thead>
                   <tr>
-                    <th><input type="checkbox" class="accent-accent" :checked="allPageFilesSelected" :aria-label="t('packages.selectPage')" @change="togglePageFiles" /></th>
+                    <th class="w-10"><input type="checkbox" class="accent-accent" :checked="allPageFilesSelected" :indeterminate.prop="fileSel.someSelected(filePageKeys)" :aria-label="t('packages.selectPage')" :title="t('packages.selectPage')" @change="togglePageFiles(($event.target as HTMLInputElement).checked)" /></th>
                     <th>
                       <TableHeaderFilter
                         v-model="fileTypeFilter"
@@ -554,7 +635,7 @@ onUnmounted(() => {
                 </thead>
                 <tbody v-if="fileSlice.length">
                   <tr v-for="f in fileSlice" :key="f.key">
-                    <td><input type="checkbox" class="accent-accent" :checked="selectedFileKeys.includes(f.key)" :aria-label="t('packages.selectFile', { name: f.filename || f.key })" @change="toggleFile(f.key)" /></td>
+                    <td><input type="checkbox" class="accent-accent" :checked="fileSel.has(f.key)" :aria-label="t('packages.selectFile', { name: f.filename || f.key })" @click="toggleFile(f.key, ($event.target as HTMLInputElement).checked, $event as MouseEvent)" /></td>
                     <td><span class="ui-badge-muted">{{ f.type || f.kind }}</span></td>
                     <td class="font-mono text-xs">{{ f.version || '-' }}</td>
                     <td class="max-w-[280px]">
@@ -598,6 +679,16 @@ onUnmounted(() => {
       danger
       @confirm="confirmDelete"
       @cancel="showDeleteModal = false"
+    />
+
+    <ModalDialog
+      v-model:visible="packageDeleteModal"
+      :title="t('packages.deleteSelected')"
+      :description="t('packages.deletePackagesConfirm', { n: packagePending.length })"
+      :confirm-text="t('common.delete')"
+      danger
+      @confirm="confirmDeletePackages"
+      @cancel="packageDeleteModal = false"
     />
   </div>
 </template>

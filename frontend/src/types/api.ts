@@ -183,6 +183,12 @@ export interface PyPIVerifyReport {
   items: PyPIVerifyItem[]
 }
 
+export interface PyPIVerifyKeys {
+  state: 'idle' | 'running' | 'completed' | 'cancelled'
+  keys: Pick<PyPIVerifyItem, 'key' | 'created_at' | 'size' | 'recommended_delete'>[]
+  total: number
+}
+
 export interface UpstreamInfo {
   versions: string[]
 }

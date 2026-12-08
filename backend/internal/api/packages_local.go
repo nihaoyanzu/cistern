@@ -1,6 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
 	"net/url"
 	"path"
 	"sort"
@@ -419,6 +422,72 @@ func rankNameMatches(names []string, q string) []string {
 	out = append(out, prefix...)
 	out = append(out, contains...)
 	return out
+}
+
+type deletePackagesRequest struct {
+	Platform string   `json:"platform"`
+	Names    []string `json:"names"`
+}
+
+// deletePackages 按「包名」批量删除缓存：一次勾选多个包，删掉它们的全部文件与索引，
+// 不必前端先拉详情再逐 key 删除。共享 blob（Docker 层）也一并清掉，缺失时按需回源。
+func (s *Server) deletePackages(w http.ResponseWriter, r *http.Request) {
+	var req deletePackagesRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	platform := normalizePlatformQuery(req.Platform)
+	if strings.TrimSpace(req.Platform) == "" {
+		http.Error(w, "platform is required", http.StatusBadRequest)
+		return
+	}
+	want := map[string]struct{}{}
+	for _, raw := range req.Names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		want[name] = struct{}{}
+	}
+	if len(want) == 0 || len(want) > 200 {
+		http.Error(w, "names must contain 1 to 200 packages", http.StatusBadRequest)
+		return
+	}
+	deleted, missing := 0, 0
+	removedKeys := make([]string, 0)
+	for _, e := range s.cache.List() {
+		if !entryBelongsToPlatform(e, platform) {
+			continue
+		}
+		name, _, _, _, ok := localIdentity(platform, e)
+		if !ok || name == "" {
+			continue
+		}
+		hit := false
+		for target := range want {
+			if localNameEqual(platform, name, target) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			continue
+		}
+		removed, err := s.dropCacheEntry(e.Key, e.CreatedAt)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if removed {
+			deleted++
+			removedKeys = append(removedKeys, e.Key)
+		} else {
+			missing++
+		}
+	}
+	s.pruneVerifyReport(removedKeys)
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted, "missing": missing, "packages": len(want)})
 }
 
 func localNameEqual(platform, a, b string) bool {
