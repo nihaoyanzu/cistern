@@ -65,7 +65,7 @@ type Server struct {
 	searchCacheMu sync.Mutex
 	searchCache   map[string]searchCacheEntry
 	verifyMu      sync.RWMutex
-	verifyReport  pypiVerifyReport
+	verifyReport  cacheVerifyReport
 	verifyCancel  context.CancelFunc
 }
 
@@ -142,10 +142,14 @@ func (s *Server) Routes() http.Handler {
 			r.Delete("/prefetch", s.deletePrefetch)
 			r.Get("/cache", s.getCache)
 			r.Delete("/cache", s.clearCache)
-			r.Get("/cache/pypi/verify", s.getPyPIVerify)
-			r.Get("/cache/pypi/verify/keys", s.getPyPIVerifyKeys)
-			r.Post("/cache/pypi/verify", s.startPyPIVerify)
-			r.Delete("/cache/pypi/verify", s.cancelPyPIVerify)
+			r.Get("/cache/pypi/verify", s.getCacheVerify)
+			r.Get("/cache/pypi/verify/keys", s.getCacheVerifyKeys)
+			r.Post("/cache/pypi/verify", s.startCacheVerify)
+			r.Delete("/cache/pypi/verify", s.cancelCacheVerify)
+			r.Get("/cache/verify", s.getCacheVerify)
+			r.Get("/cache/verify/keys", s.getCacheVerifyKeys)
+			r.Post("/cache/verify", s.startCacheVerify)
+			r.Delete("/cache/verify", s.cancelCacheVerify)
 			r.Get("/packages", s.listPackages)
 			r.Get("/packages/detail", s.getPackage)
 			r.Get("/packages/{name}", s.getPackage)

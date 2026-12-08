@@ -272,6 +272,17 @@ func stripChecksumSuffix(name string) string {
 	return name
 }
 
+// IsChecksumPath 是否为校验副文件（.sha1/.md5/.sha256/.sha512）。
+func IsChecksumPath(p string) bool {
+	base := strings.ToLower(path.Base(normalizePath(p)))
+	for _, ext := range checksumExts {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasArtifactExt(name string) bool {
 	lower := strings.ToLower(name)
 	for ext := range artifactExts {

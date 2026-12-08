@@ -508,7 +508,8 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	}
 	_ = e.cache.ClearChunks(chunkIdentity)
 	_ = os.Remove(tmp)
-	return &Result{Entry: entry, ContentType: ct, Size: size, FromCache: false, Strategy: "parallel"}, nil
+		RememberVerifiedFile(entry.FilePath, entry.Digest)
+return &Result{Entry: entry, ContentType: ct, Size: size, FromCache: false, Strategy: "parallel"}, nil
 }
 
 func (e *Engine) tryAuthRefresh(ctx context.Context, opt *Options, challenge http.Header) error {

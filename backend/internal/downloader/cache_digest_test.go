@@ -61,3 +61,49 @@ func TestCachedMatchesKnownDigestUsesStoredReference(t *testing.T) {
 		t.Fatal("corruption accepted after URL hint expired")
 	}
 }
+
+func TestCachedMatchesDigestMemoizesUntilFingerprintChanges(t *testing.T) {
+	data := []byte("correct")
+	path := filepath.Join(t.TempDir(), "memo.whl")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	entry := &cache.Entry{FilePath: path, Digest: hex.EncodeToString(sum[:])}
+
+	digestComputeCount.Store(0)
+	for i := 0; i < 5; i++ {
+		if !CachedMatchesDigest(entry, hex.EncodeToString(sum[:])) {
+			t.Fatal("valid digest rejected")
+		}
+	}
+	if got := digestComputeCount.Load(); got != 1 {
+		t.Fatalf("hashed %d times for 5 hits, want 1", got)
+	}
+
+	// 文件被改动（大小变化）→ 指纹失效，重新计算并发现不符
+	if err := os.WriteFile(path, []byte("corrupt-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if CachedMatchesDigest(entry, hex.EncodeToString(sum[:])) {
+		t.Fatal("corruption accepted after file changed")
+	}
+	if got := digestComputeCount.Load(); got != 2 {
+		t.Fatalf("hashed %d times, want 2 after change", got)
+	}
+}
+
+func TestResolveExpectedDigestUsesLinkedDigest(t *testing.T) {
+	linked := hex.EncodeToString(sha256.New().Sum(nil)) // 64 hex
+	if len(linked) != 64 {
+		t.Fatalf("linked digest length %d", len(linked))
+	}
+	opt := &Options{
+		URL:          "https://huggingface.co/org/repo/resolve/main/weights.bin?download=true",
+		LinkedDigest: linked,
+	}
+	opt.resolveExpectedDigest()
+	if opt.ExpectedSHA256 != linked {
+		t.Fatalf("expected digest = %q, want linked %q", opt.ExpectedSHA256, linked)
+	}
+}

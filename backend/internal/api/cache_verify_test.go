@@ -3,16 +3,21 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nihaoyanzu/cistern/internal/cache"
+	"github.com/nihaoyanzu/cistern/internal/downloader"
 )
 
 func TestPyPIVerifyDetectsCorruptStoredFile(t *testing.T) {
@@ -36,31 +41,31 @@ func TestPyPIVerifyDetectsCorruptStoredFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := &Server{cache: manager}
-	if item := server.verifyPyPIEntry(context.Background(), *entry); item.Status != "valid" {
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "valid" {
 		t.Fatalf("valid file status = %q", item.Status)
 	}
 	if err := os.WriteFile(entry.FilePath, []byte("wrong"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if item := server.verifyPyPIEntry(context.Background(), *entry); item.Status != "invalid" || !item.RecommendedDelete {
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "invalid" || !item.RecommendedDelete {
 		t.Fatalf("corrupt file result = %#v", item)
 	}
 	if err := os.Remove(entry.FilePath); err != nil {
 		t.Fatal(err)
 	}
-	if item := server.verifyPyPIEntry(context.Background(), *entry); item.Status != "missing" || !item.RecommendedDelete {
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "missing" || !item.RecommendedDelete {
 		t.Fatalf("missing file result = %#v", item)
 	}
 }
 
 func TestPyPIDuplicatesPreferCurrentSourceAndKeepConflicts(t *testing.T) {
 	const digest = "aabb"
-	items := []pypiVerifyItem{
-		{Key: "old", SourceURL: "https://mirrors.aliyun.com/pypi/packages/ab/cd/pkg-1.0-py3-none-any.whl", ActualSHA256: digest, Status: "valid"},
-		{Key: "current", SourceURL: "https://pypi.tuna.tsinghua.edu.cn/packages/ab/cd/pkg-1.0-py3-none-any.whl", ActualSHA256: digest, Status: "valid"},
+	items := []cacheVerifyItem{
+		{Key: "old", Platform: "pypi", Name: "pkg", Version: "1.0", Filename: "pkg-1.0-py3-none-any.whl", SourceURL: "https://mirrors.aliyun.com/pypi/packages/ab/cd/pkg-1.0-py3-none-any.whl", ActualSHA256: digest, Status: "valid"},
+		{Key: "current", Platform: "pypi", Name: "pkg", Version: "1.0", Filename: "pkg-1.0-py3-none-any.whl", SourceURL: "https://pypi.tuna.tsinghua.edu.cn/packages/ab/cd/pkg-1.0-py3-none-any.whl", ActualSHA256: digest, Status: "valid"},
 	}
 	entries := []cache.Entry{{Key: "old", LastAccess: time.Now()}, {Key: "current", LastAccess: time.Now().Add(-time.Hour)}}
-	classifyPyPIDuplicates(items, entries, "https://pypi.tuna.tsinghua.edu.cn")
+	classifyVerifyDuplicates(items, entries, map[string]string{"pypi": "https://pypi.tuna.tsinghua.edu.cn"})
 	if items[0].Status != "duplicate" || !items[0].RecommendedDelete || items[0].DuplicateOf != "current" {
 		t.Fatalf("old mirror result = %#v", items[0])
 	}
@@ -69,14 +74,14 @@ func TestPyPIDuplicatesPreferCurrentSourceAndKeepConflicts(t *testing.T) {
 	}
 	items[0].Status, items[0].RecommendedDelete, items[0].DuplicateOf = "valid", false, ""
 	items[1].Status = "unverified"
-	classifyPyPIDuplicates(items, entries, "https://pypi.tuna.tsinghua.edu.cn")
+	classifyVerifyDuplicates(items, entries, map[string]string{"pypi": "https://pypi.tuna.tsinghua.edu.cn"})
 	if items[0].RecommendedDelete || !items[1].RecommendedDelete {
 		t.Fatalf("trusted digest must be kept over current source: %#v", items)
 	}
 	items[0].Status, items[0].RecommendedDelete, items[0].DuplicateOf = "valid", false, ""
 	items[1].Status, items[1].RecommendedDelete, items[1].DuplicateOf = "valid", false, ""
 	items[1].ActualSHA256 = "different"
-	classifyPyPIDuplicates(items, entries, "https://pypi.tuna.tsinghua.edu.cn")
+	classifyVerifyDuplicates(items, entries, map[string]string{"pypi": "https://pypi.tuna.tsinghua.edu.cn"})
 	if !items[0].ContentConflict || !items[1].ContentConflict || items[0].RecommendedDelete || items[1].RecommendedDelete {
 		t.Fatalf("conflicting content was suggested for deletion: %#v", items)
 	}
@@ -112,9 +117,9 @@ func TestBulkDeleteRemovesMissingFileMetadata(t *testing.T) {
 }
 
 func TestPyPIVerifyKeysReturnsIssuesAndSuggested(t *testing.T) {
-	server := &Server{verifyReport: pypiVerifyReport{
+	server := &Server{verifyReport: cacheVerifyReport{
 		State: "completed", IssueTotal: 3,
-		Items: []pypiVerifyItem{
+		Items: []cacheVerifyItem{
 			{Key: "valid", Status: "valid"},
 			{Key: "bad", Status: "invalid", RecommendedDelete: true, Size: 10, CreatedAt: time.Unix(100, 0)},
 			{Key: "dup", Status: "duplicate", RecommendedDelete: true, Size: 20},
@@ -123,14 +128,14 @@ func TestPyPIVerifyKeysReturnsIssuesAndSuggested(t *testing.T) {
 	}}
 	request := httptest.NewRequest("GET", "/api/v1/cache/pypi/verify/keys?suggested=1", nil)
 	response := httptest.NewRecorder()
-	server.getPyPIVerifyKeys(response, request)
+	server.getCacheVerifyKeys(response, request)
 	if response.Code != 200 {
 		t.Fatalf("status %d: %s", response.Code, response.Body.String())
 	}
 	var payload struct {
-		State string           `json:"state"`
-		Total int              `json:"total"`
-		Keys  []pypiVerifyItem `json:"keys"`
+		State string            `json:"state"`
+		Total int               `json:"total"`
+		Keys  []cacheVerifyItem `json:"keys"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
@@ -208,9 +213,9 @@ func TestDeletePackagesRejectsEmptySelection(t *testing.T) {
 }
 
 func TestPyPIVerifyPagesIssuesWithoutSendingFullReport(t *testing.T) {
-	server := &Server{verifyReport: pypiVerifyReport{
+	server := &Server{verifyReport: cacheVerifyReport{
 		State: "completed", IssueTotal: 3,
-		Items: []pypiVerifyItem{
+		Items: []cacheVerifyItem{
 			{Key: "valid", Status: "valid"},
 			{Key: "first", Status: "invalid"},
 			{Key: "second", Status: "duplicate"},
@@ -219,15 +224,140 @@ func TestPyPIVerifyPagesIssuesWithoutSendingFullReport(t *testing.T) {
 	}}
 	request := httptest.NewRequest("GET", "/api/v1/cache/pypi/verify?issues=1&page=2&page_size=2", nil)
 	response := httptest.NewRecorder()
-	server.getPyPIVerify(response, request)
+	server.getCacheVerify(response, request)
 	if response.Code != 200 {
 		t.Fatalf("status %d: %s", response.Code, response.Body.String())
 	}
-	var report pypiVerifyReport
+	var report cacheVerifyReport
 	if err := json.Unmarshal(response.Body.Bytes(), &report); err != nil {
 		t.Fatal(err)
 	}
 	if report.IssueTotal != 3 || report.Page != 2 || len(report.Items) != 1 || report.Items[0].Key != "third" {
 		t.Fatalf("unexpected page: %+v", report)
+	}
+}
+
+func TestVerifyCacheEntrySupportsSRIDigest(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte("npm tarball bytes")
+	sum := sha512.Sum512(data)
+	sri := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+	src := "https://registry.npmjs.org/npm-sri-verify-test/-/npm-sri-verify-test-1.0.0.tgz"
+	downloader.RememberIntegrity(src, sri)
+	file := filepath.Join(t.TempDir(), "npm-sri-verify-test-1.0.0.tgz")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := manager.Put("npm:pkg:"+src, file, "application/octet-stream", 0, cache.Meta{
+		SourceURL: src,
+		Kind:      "package",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	item := server.verifyCacheEntry(context.Background(), *entry)
+	if item.Status != "valid" || item.ExpectedSHA256 != sri || item.Platform != "npm" {
+		t.Fatalf("SRI verify item = %#v", item)
+	}
+	if err := os.WriteFile(entry.FilePath, []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "invalid" {
+		t.Fatalf("tampered SRI file status = %q", item.Status)
+	}
+}
+
+func TestVerifyCacheEntryUsesUpstreamDigestForHF(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte("hf weights")
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	src := "https://huggingface.co/org-hf/repo-hf/resolve/main/weights.bin"
+	file := filepath.Join(t.TempDir(), "weights.bin")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := manager.Put("hf:pkg:weights", file, "application/octet-stream", 0, cache.Meta{
+		SourceURL:      src,
+		Kind:           "package",
+		UpstreamDigest: digest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	item := server.verifyCacheEntry(context.Background(), *entry)
+	if item.Status != "valid" || item.ExpectedSHA256 != digest {
+		t.Fatalf("HF upstream digest item = %#v", item)
+	}
+	if err := os.WriteFile(entry.FilePath, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "invalid" || !item.RecommendedDelete {
+		t.Fatalf("HF tampered item = %#v", item)
+	}
+}
+
+func TestVerifyPlatformFilter(t *testing.T) {
+	cases := map[string]string{
+		"":     "",
+		"all":  "",
+		"hf":   "huggingface",
+		"go":   "goproxy",
+		"npm":  "npm",
+		"PyPI": "pypi",
+	}
+	for input, want := range cases {
+		if got := verifyPlatformFilter(input); got != want {
+			t.Fatalf("verifyPlatformFilter(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestVerifyIdentitySeparatesModules(t *testing.T) {
+	a := cacheVerifyItem{Platform: "npm", Name: "pkg", Version: "1.0", Filename: "pkg-1.0.tgz"}
+	b := cacheVerifyItem{Platform: "maven", Name: "pkg", Version: "1.0", Filename: "pkg-1.0.tgz"}
+	if verifyIdentity(a) == verifyIdentity(b) {
+		t.Fatal("identity collided across modules")
+	}
+	if verifyIdentity(cacheVerifyItem{}) != "" {
+		t.Fatal("empty item should have empty identity")
+	}
+}
+
+func TestVerifyCacheEntrySupportsSHA1Reference(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte("maven jar bytes")
+	sum1 := sha1.Sum(data)
+	src := "https://repo1.maven.org/maven2/com/acme/sha1-test/1.0/sha1-test-1.0.jar"
+	downloader.RememberDigestValue(src, "sha1:"+hex.EncodeToString(sum1[:]))
+	file := filepath.Join(t.TempDir(), "sha1-test-1.0.jar")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := manager.Put("maven:pkg:sha1-test", file, "application/java-archive", 0, cache.Meta{
+		SourceURL: src,
+		Kind:      "package",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	item := server.verifyCacheEntry(context.Background(), *entry)
+	if item.Status != "valid" || !strings.HasPrefix(item.ExpectedSHA256, "sha1:") {
+		t.Fatalf("sha1 verify item = %#v", item)
 	}
 }

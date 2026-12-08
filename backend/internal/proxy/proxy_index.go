@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -77,6 +79,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 				if len(result.body) > 0 && result.contentType != "" {
 					body := result.body
 					body, _ = platform.MaybeGunzip(body)
+					if err := verifyIndexBody(plat, r.URL.Path, m.TargetURL, nil, body); err != nil {
+						http.Error(w, err.Error(), http.StatusBadGateway)
+						return "miss", err
+					}
 					ct := indexContentType(plat, result.contentType, clientAccept, body)
 					if _, err := s.cache.PutBytes(cacheKey, body, ct, cfg.Cache.IndexTTLSeconds, cache.Meta{
 						SourceURL:    m.TargetURL,
@@ -140,6 +146,14 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 	}
 
 	body, _ = platform.MaybeGunzip(body)
+	if err := verifyIndexBody(plat, r.URL.Path, m.TargetURL, respHeader, body); err != nil {
+		if s.log != nil {
+			s.log.Warn("index digest mismatch; refusing to cache",
+				zap.String("url", m.TargetURL), zap.Error(err))
+		}
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return "miss", err
+	}
 	ct := indexContentType(plat, respHeader.Get("Content-Type"), clientAccept, body)
 	if r.Method == http.MethodGet && status >= 200 && status < 300 {
 		if _, err := s.cache.PutBytes(cacheKey, body, ct, cfg.Cache.IndexTTLSeconds, cache.Meta{
@@ -251,6 +265,14 @@ func (s *Server) doRevalidation(cacheKey, targetURL, platName string, stale *cac
 // serveRevalidated 从续期结果响应客户端
 func (s *Server) serveRevalidated(w http.ResponseWriter, r *http.Request, result *revalResult, plat platform.Platform, cfg config.Config, boost bool) (string, error) {
 	data, _ := platform.MaybeGunzip(result.body)
+	if err := verifyIndexBody(plat, r.URL.Path, result.entry.SourceURL, nil, data); err != nil {
+		if s.log != nil {
+			s.log.Warn("index digest mismatch on revalidation",
+				zap.String("url", result.entry.SourceURL), zap.Error(err))
+		}
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return "miss", err
+	}
 	accept := r.Header.Get("Accept")
 	ct := indexContentType(plat, result.contentType, accept, data)
 	rememberIndexDigests(data, result.entry.SourceURL, cfg)
@@ -288,6 +310,16 @@ func (s *Server) serveCachedIndex(w http.ResponseWriter, r *http.Request, entry 
 		return "miss", err
 	}
 	data, _ = platform.MaybeGunzip(data)
+	if err := verifyIndexBody(plat, r.URL.Path, entry.SourceURL, nil, data); err != nil {
+		// 摘要不符：删掉坏条目，下次请求重新回源，避免把错误内容继续发出去
+		_ = s.cache.Delete(entry.Key)
+		if s.log != nil {
+			s.log.Warn("cached index digest mismatch; dropped",
+				zap.String("key", entry.Key), zap.String("url", entry.SourceURL), zap.Error(err))
+		}
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return "miss", err
+	}
 	accept := r.Header.Get("Accept")
 	ct := indexContentType(plat, entry.ContentType, accept, data)
 	rememberIndexDigests(data, entry.SourceURL, cfg)
@@ -328,6 +360,24 @@ func decorateIndexHeaders(w http.ResponseWriter, plat platform.Platform, body []
 	if d, ok := plat.(platform.IndexHeaderDecorator); ok {
 		d.DecorateIndexHeaders(w, body)
 	}
+}
+
+// verifyIndexBody 校验索引正文与上游声明的 sha256（目前用于 Docker manifest）。
+// 返回空串表示该平台/该请求没有可信摘要，跳过校验。
+func verifyIndexBody(plat platform.Platform, reqPath, targetURL string, respHeader http.Header, body []byte) error {
+	provider, ok := plat.(platform.IndexDigestProvider)
+	if !ok {
+		return nil
+	}
+	want := provider.ExpectedIndexDigest(reqPath, targetURL, respHeader)
+	if want == "" {
+		return nil
+	}
+	sum := sha256.Sum256(body)
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return fmt.Errorf("index digest mismatch: want %s got %s", want, got)
+	}
+	return nil
 }
 
 func statusSuggestsAuth(err error) bool {

@@ -8,7 +8,7 @@ import { api } from '@/api/client'
 import { useSelection } from '@/composables/useSelection'
 import { useSessionStore } from '@/stores/session'
 import { useToastStore } from '@/stores/toast'
-import type { AppConfig, PyPIVerifyReport } from '@/types/api'
+import type { AppConfig, CacheVerifyReport } from '@/types/api'
 import { fmtBytes } from '@/lib/format'
 import { MODULES } from '@/modules/registry'
 
@@ -25,7 +25,7 @@ const showClearModal = ref(false)
 const showRestartModal = ref(false)
 const clearing = ref(false)
 const restarting = ref(false)
-const verifyReport = ref<PyPIVerifyReport | null>(null)
+const verifyReport = ref<CacheVerifyReport | null>(null)
 const verifyLoading = ref(false)
 const verifyDeleting = ref(false)
 const verifyDeleteModal = ref(false)
@@ -37,6 +37,8 @@ const verifyMeta = ref<Record<string, { createdAt: string; size: number }>>({})
 const verifyPending = ref<string[]>([])
 const verifyPage = ref(1)
 const verifyPageSize = 50
+// 校验范围：空串 = 全部模块
+const verifyPlatform = ref('')
 let verifyPoll: number | undefined
 let latestVerifyLoad = 0
 const verifyPageCount = computed(() => Math.max(1, Math.ceil((verifyReport.value?.issue_total || 0) / verifyPageSize)))
@@ -114,7 +116,7 @@ function setTab(id: typeof tab.value) {
 async function loadVerifyReport() {
   const loadID = ++latestVerifyLoad
   try {
-    const report = await api.getPyPIVerify(verifyPage.value, verifyPageSize)
+    const report = await api.getCacheVerify(verifyPage.value, verifyPageSize, verifyPlatform.value)
     if (loadID !== latestVerifyLoad) return
     verifyReport.value = report
     // 本页条目的创建时间/大小先记下来，Shift 连选与整页勾选也能带上乐观校验
@@ -132,6 +134,19 @@ async function loadVerifyReport() {
     window.clearInterval(verifyPoll)
     toast.err(e.message || t('system.verifyFailed'))
   }
+}
+
+function moduleLabel(id: string) {
+  const mod = MODULES.find((m) => m.id === id)
+  return mod ? t(mod.labelKey) : id
+}
+
+function changeVerifyPlatform(value: string) {
+  verifyPlatform.value = value
+  clearVerifySelection()
+  verifyPage.value = 1
+  // 上次报告可能来自别的模块：切换范围后先清空，等用户点「开始校验」
+  verifyReport.value = null
 }
 
 function changeVerifyPage(page: number) {
@@ -159,7 +174,7 @@ function selectVerifySuggested() {
 /** 跨页「全选建议清理项 / 全部问题」：只取 key，不逐页拉完整报告 */
 async function selectVerifyAll(suggested: boolean) {
   try {
-    const res = await api.getPyPIVerifyKeys(suggested)
+    const res = await api.getCacheVerifyKeys(suggested)
     rememberVerify(res.keys.map((item) => ({ key: item.key, created_at: item.created_at, size: item.size })))
     verifySel.addMany(res.keys.map((item) => item.key))
   } catch (e: any) {
@@ -177,7 +192,7 @@ async function startVerify() {
   clearVerifySelection()
   verifyPage.value = 1
   try {
-    await api.startPyPIVerify()
+    await api.startCacheVerify(verifyPlatform.value)
     await loadVerifyReport()
     if (verifyReport.value?.state === 'running') pollVerify()
   } catch (e: any) {
@@ -189,14 +204,14 @@ async function startVerify() {
 
 async function cancelVerify() {
   try {
-    await api.cancelPyPIVerify()
+    await api.cancelCacheVerify()
     await loadVerifyReport()
   } catch (e: any) {
     toast.err(e.message || t('system.verifyFailed'))
   }
 }
 
-function toggleVerifyKey(item: PyPIVerifyReport['items'][number], checked: boolean, ev?: MouseEvent) {
+function toggleVerifyKey(item: CacheVerifyReport['items'][number], checked: boolean, ev?: MouseEvent) {
   verifySel.toggle(item.key, checked, ev?.shiftKey ? verifyPageKeys.value : [])
 }
 
@@ -210,7 +225,7 @@ function requestDeleteSelected() {
   verifyDeleteModal.value = true
 }
 
-function requestDeleteOne(item: PyPIVerifyReport['items'][number]) {
+function requestDeleteOne(item: CacheVerifyReport['items'][number]) {
   rememberVerify([item])
   verifyPending.value = [item.key]
   verifyDeleteModal.value = true
@@ -779,6 +794,16 @@ onUnmounted(() => window.clearInterval(verifyPoll))
         <h3 class="ui-section-title">{{ t('system.verifyTitle') }}</h3>
         <p class="mb-3 text-xs text-muted">{{ t('system.verifyHint') }}</p>
         <div class="flex flex-wrap items-center gap-2">
+          <select
+            class="ui-input !w-auto"
+            :value="verifyPlatform"
+            :disabled="verifyReport?.state === 'running'"
+            :aria-label="t('system.verifyPlatform')"
+            @change="changeVerifyPlatform(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">{{ t('system.verifyPlatformAll') }}</option>
+            <option v-for="m in MODULES" :key="m.id" :value="m.id">{{ t(m.labelKey) }}</option>
+          </select>
           <button class="ui-btn" :disabled="verifyLoading || verifyReport?.state === 'running'" @click="startVerify">{{ t('system.verifyStart') }}</button>
           <button v-if="verifyReport?.state === 'running'" class="ui-btn" @click="cancelVerify">{{ t('system.verifyCancel') }}</button>
           <span v-if="verifyReport && verifyReport.state !== 'idle'" class="text-xs text-muted">
@@ -811,6 +836,7 @@ onUnmounted(() => window.clearInterval(verifyPoll))
                       @change="toggleVerifyPage(($event.target as HTMLInputElement).checked)"
                     />
                   </th>
+                  <th>{{ t('system.verifyPlatformColumn') }}</th>
                   <th>{{ t('packages.fileName') }}</th>
                   <th>{{ t('system.verifyStatus') }}</th>
                   <th>{{ t('packages.size') }}</th>
@@ -828,6 +854,7 @@ onUnmounted(() => window.clearInterval(verifyPoll))
                       @click="toggleVerifyKey(item, ($event.target as HTMLInputElement).checked, $event as MouseEvent)"
                     />
                   </td>
+                  <td class="whitespace-nowrap text-xs">{{ moduleLabel(item.platform) }}</td>
                   <td class="max-w-[340px]">
                     <div class="truncate font-mono text-xs" :title="item.source_url">{{ item.filename }}</div>
                     <div class="truncate text-xs text-muted" :title="item.source_url">{{ item.source_url }}</div>

@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -1730,6 +1731,19 @@ func fileSHA256Hex(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func fileSHA1Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha1.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func fileDigestBase64(path string, h hash.Hash) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1771,6 +1785,17 @@ func verifyAndNormalizeDigest(path, expected string) (string, error) {
 		want := strings.TrimPrefix(exp, "sha256-")
 		if sum != want {
 			return "", fmt.Errorf("sha256 mismatch: want %s got %s", want, sum)
+		}
+		return sumHex, nil
+	case strings.HasPrefix(exp, "sha1:"):
+		// Maven 仓库常只发布 .sha1；仍按它校验，入库摘要统一换算成 sha256。
+		want := strings.ToLower(strings.TrimPrefix(exp, "sha1:"))
+		sum, err := fileSHA1Hex(path)
+		if err != nil {
+			return "", err
+		}
+		if sum != want {
+			return "", fmt.Errorf("sha1 mismatch: want %s got %s", want, sum)
 		}
 		return sumHex, nil
 	default:

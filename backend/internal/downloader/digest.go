@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -68,7 +69,7 @@ func validStoredDigest(v string) bool {
 	if len(v) == 64 && isHex64(v) {
 		return true
 	}
-	return strings.HasPrefix(v, "sha256-") || strings.HasPrefix(v, "sha512-")
+	return strings.HasPrefix(v, "sha256-") || strings.HasPrefix(v, "sha512-") || strings.HasPrefix(v, "sha1:")
 }
 
 func normalizeStoredDigest(v string) string {
@@ -76,7 +77,24 @@ func normalizeStoredDigest(v string) string {
 	if len(v) == 64 && isHex64(v) {
 		return strings.ToLower(v)
 	}
+	if strings.HasPrefix(strings.ToLower(v), "sha1:") {
+		return strings.ToLower(v)
+	}
 	return v
+}
+
+// isLowerHex 小写十六进制串（长度不限）。
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func isHex64(s string) bool {
@@ -187,6 +205,19 @@ func RememberDigest(rawURL, sha256hex string) {
 	storeDigest(rawURL, sha256hex)
 }
 
+// RememberDigestValue 记录裸 sha256 hex、sha1:<hex> 或 SRI 形式的期望摘要。
+func RememberDigestValue(rawURL, value string) {
+	v := strings.ToLower(strings.TrimSpace(value))
+	switch {
+	case len(v) == 64 && isHex64(v):
+		RememberDigest(rawURL, v)
+	case strings.HasPrefix(v, "sha1:") && len(v) == 45 && isLowerHex(v[5:]):
+		storeDigest(rawURL, v)
+	case strings.HasPrefix(v, "sha256-"), strings.HasPrefix(v, "sha512-"):
+		storeDigest(rawURL, v)
+	}
+}
+
 // RememberIntegrity 记录 npm SRI（sha512-… / sha256-…）或裸 sha256 hex。
 func RememberIntegrity(rawURL, integrity string) {
 	integrity = strings.TrimSpace(integrity)
@@ -253,6 +284,12 @@ func (opt *Options) resolveExpectedDigest() {
 	}
 	if d := LookupDigest(opt.URL); d != "" {
 		opt.ExpectedSHA256 = d
+		return
+	}
+	// Hugging Face 的 X-Linked-Etag 就是 git LFS oid（文件 sha256），
+	// 之前只记进 UpstreamDigest 当强 ETag 用；这里直接当期望摘要参与校验。
+	if d := trustedSHA256Hex(opt.LinkedDigest); d != "" {
+		opt.ExpectedSHA256 = d
 	}
 }
 
@@ -274,6 +311,19 @@ func verifyAndRemember(path string, opt Options) error {
 		}
 		RememberIntegrity(opt.metaSource(), exp)
 		RememberIntegrity(opt.URL, exp)
+		return nil
+	case strings.HasPrefix(exp, "sha1:"):
+		sum, err := fileSHA1(path)
+		if err != nil {
+			return err
+		}
+		want := strings.ToLower(strings.TrimPrefix(exp, "sha1:"))
+		if sum != want {
+			_ = os.Remove(path)
+			return fmt.Errorf("sha1 mismatch: want %s got %s", want, sum)
+		}
+		RememberDigestValue(opt.metaSource(), exp)
+		RememberDigestValue(opt.URL, exp)
 		return nil
 	case strings.HasPrefix(exp, "sha256-"):
 		sum, err := fileDigestBase64(path, sha256.New())
@@ -310,6 +360,19 @@ func fileSHA256(path string) (string, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA1(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha1.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}

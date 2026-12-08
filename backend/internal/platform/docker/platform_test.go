@@ -200,3 +200,22 @@ func TestRouteVariants(t *testing.T) {
 		t.Fatalf("missing upstream = %+v", m)
 	}
 }
+
+func TestExpectedIndexDigest(t *testing.T) {
+	hexSum := strings.Repeat("ab", 32)
+	p := &DockerPlatform{}
+	if got := p.ExpectedIndexDigest("/v2/library/nginx/manifests/sha256:"+hexSum, "", nil); got != hexSum {
+		t.Fatalf("path digest = %q, want %q", got, hexSum)
+	}
+	header := http.Header{}
+	header.Set("Docker-Content-Digest", "sha256:"+hexSum)
+	if got := p.ExpectedIndexDigest("/v2/library/nginx/manifests/latest", "", header); got != hexSum {
+		t.Fatalf("header digest = %q, want %q", got, hexSum)
+	}
+	if got := p.ExpectedIndexDigest("/v2/library/nginx/manifests/latest", "", nil); got != "" {
+		t.Fatalf("tag without digest = %q, want empty", got)
+	}
+	if got := p.ExpectedIndexDigest("/v2/library/nginx/manifests/sha256:short", "", nil); got != "" {
+		t.Fatalf("invalid digest = %q, want empty", got)
+	}
+}

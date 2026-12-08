@@ -2,23 +2,31 @@ package api
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"path"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/nihaoyanzu/cistern/internal/cache"
 	"github.com/nihaoyanzu/cistern/internal/downloader"
-	pypihandler "github.com/nihaoyanzu/cistern/internal/handlers/pypi"
 )
 
-type pypiVerifyItem struct {
+// cacheVerifyItem 单条缓存文件的校验结果。字段名沿用 PyPI 时期的 JSON，
+// 非 PyPI 模块复用同一套（expected 里可能是 sha256 hex，也可能是 npm 的 SRI）。
+type cacheVerifyItem struct {
 	Key               string    `json:"key"`
+	Platform          string    `json:"platform"`
+	Name              string    `json:"name,omitempty"`
+	Version           string    `json:"version,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	Filename          string    `json:"filename"`
 	SourceURL         string    `json:"source_url"`
@@ -32,20 +40,21 @@ type pypiVerifyItem struct {
 	Error             string    `json:"error,omitempty"`
 }
 
-type pypiVerifyReport struct {
-	State       string           `json:"state"` // idle | running | completed | cancelled
-	StartedAt   time.Time        `json:"started_at,omitempty"`
-	FinishedAt  time.Time        `json:"finished_at,omitempty"`
-	Total       int              `json:"total"`
-	Scanned     int              `json:"scanned"`
-	IssueTotal  int              `json:"issue_total"`
-	Page        int              `json:"page"`
-	PageSize    int              `json:"page_size"`
-	Recoverable int64            `json:"recoverable_bytes"`
-	Items       []pypiVerifyItem `json:"items"`
+type cacheVerifyReport struct {
+	State       string            `json:"state"` // idle | running | completed | cancelled
+	Platform    string            `json:"platform,omitempty"`
+	StartedAt   time.Time         `json:"started_at,omitempty"`
+	FinishedAt  time.Time         `json:"finished_at,omitempty"`
+	Total       int               `json:"total"`
+	Scanned     int               `json:"scanned"`
+	IssueTotal  int               `json:"issue_total"`
+	Page        int               `json:"page"`
+	PageSize    int               `json:"page_size"`
+	Recoverable int64             `json:"recoverable_bytes"`
+	Items       []cacheVerifyItem `json:"items"`
 }
 
-func (s *Server) getPyPIVerify(w http.ResponseWriter, r *http.Request) {
+func (s *Server) getCacheVerify(w http.ResponseWriter, r *http.Request) {
 	page := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	pageSize := parsePositiveInt(r.URL.Query().Get("page_size"), 50)
 	if pageSize > 100 {
@@ -57,7 +66,7 @@ func (s *Server) getPyPIVerify(w http.ResponseWriter, r *http.Request) {
 	onlyIssues := r.URL.Query().Get("issues") == "1"
 	s.verifyMu.RLock()
 	report := s.verifyReport
-	pageItems := make([]pypiVerifyItem, 0, pageSize)
+	pageItems := make([]cacheVerifyItem, 0, pageSize)
 	start := (page - 1) * pageSize
 	seen := 0
 	for _, item := range report.Items {
@@ -82,13 +91,13 @@ func (s *Server) getPyPIVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-// getPyPIVerifyKeys 返回所有问题条目（或仅建议删除的）key，供前端「全选所有问题」。
+// getCacheVerifyKeys 返回所有问题条目（或仅建议删除的）key，供前端「全选所有问题」。
 // 报告可能有上千条，逐页拉完整报告只为拼 key 太浪费；这里只回 key/大小/创建时间。
-func (s *Server) getPyPIVerifyKeys(w http.ResponseWriter, r *http.Request) {
+func (s *Server) getCacheVerifyKeys(w http.ResponseWriter, r *http.Request) {
 	suggested := r.URL.Query().Get("suggested") == "1"
 	s.verifyMu.RLock()
 	state := s.verifyReport.State
-	items := make([]pypiVerifyItem, 0, s.verifyReport.IssueTotal)
+	items := make([]cacheVerifyItem, 0, s.verifyReport.IssueTotal)
 	for _, item := range s.verifyReport.Items {
 		if item.Status == "valid" {
 			continue
@@ -96,8 +105,9 @@ func (s *Server) getPyPIVerifyKeys(w http.ResponseWriter, r *http.Request) {
 		if suggested && !item.RecommendedDelete {
 			continue
 		}
-		items = append(items, pypiVerifyItem{
+		items = append(items, cacheVerifyItem{
 			Key:               item.Key,
+			Platform:          item.Platform,
 			CreatedAt:         item.CreatedAt,
 			Size:              item.Size,
 			RecommendedDelete: item.RecommendedDelete,
@@ -110,29 +120,60 @@ func (s *Server) getPyPIVerifyKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"state": state, "keys": items, "total": len(items)})
 }
 
-func (s *Server) startPyPIVerify(w http.ResponseWriter, _ *http.Request) {
+// verifyPlatformFilter 归一化平台过滤参数，空/unknown 表示全部模块。
+func verifyPlatformFilter(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" || p == "all" || p == "*" {
+		return ""
+	}
+	return normalizePlatformQuery(p)
+}
+
+func (s *Server) startCacheVerify(w http.ResponseWriter, r *http.Request) {
+	platform := verifyPlatformFilter(r.URL.Query().Get("platform"))
 	s.verifyMu.Lock()
 	if s.verifyReport.State == "running" {
 		s.verifyMu.Unlock()
-		http.Error(w, "PyPI verification already running", http.StatusConflict)
+		http.Error(w, "cache verification already running", http.StatusConflict)
 		return
 	}
 	entries := make([]cache.Entry, 0)
 	for _, entry := range s.cache.List() {
-		if entry.Kind == "package" && cache.ClassifyPlatform(entry) == "pypi" {
-			entries = append(entries, entry)
+		if entry.Kind != "package" {
+			continue
 		}
+		if platform != "" && platformOfEntry(entry) != platform {
+			continue
+		}
+		entries = append(entries, entry)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.verifyCancel = cancel
-	s.verifyReport = pypiVerifyReport{State: "running", StartedAt: time.Now(), Total: len(entries), Items: []pypiVerifyItem{}}
+	s.verifyReport = cacheVerifyReport{State: "running", Platform: platform, StartedAt: time.Now(), Total: len(entries), Items: []cacheVerifyItem{}}
 	s.verifyMu.Unlock()
-	currentRoot := strings.TrimRight(s.cfg.Get().Platforms["pypi"].FileUpstream, "/")
-	go s.runPyPIVerify(ctx, entries, currentRoot)
-	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "total": len(entries)})
+
+	roots := s.currentUpstreamRoots()
+	go s.runCacheVerify(ctx, entries, roots)
+	writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "total": len(entries), "platform": platform})
 }
 
-func (s *Server) cancelPyPIVerify(w http.ResponseWriter, _ *http.Request) {
+// currentUpstreamRoots 各模块当前回源根（重复文件优先保留当前上游的副本）。
+func (s *Server) currentUpstreamRoots() map[string]string {
+	cfg := s.cfg.Get()
+	roots := make(map[string]string, len(cfg.Platforms))
+	for name, pc := range cfg.Platforms {
+		root := strings.TrimRight(strings.TrimSpace(pc.FileUpstream), "/")
+		if root == "" {
+			root = strings.TrimRight(strings.TrimSpace(pc.Upstream), "/")
+		}
+		if root != "" {
+			roots[name] = root
+		}
+	}
+	return roots
+}
+
+func (s *Server) cancelCacheVerify(w http.ResponseWriter, _ *http.Request) {
 	s.verifyMu.RLock()
 	cancel := s.verifyCancel
 	running := s.verifyReport.State == "running"
@@ -143,19 +184,19 @@ func (s *Server) cancelPyPIVerify(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": running})
 }
 
-func (s *Server) runPyPIVerify(ctx context.Context, entries []cache.Entry, currentRoot string) {
-	items := make([]pypiVerifyItem, 0, len(entries))
+func (s *Server) runCacheVerify(ctx context.Context, entries []cache.Entry, roots map[string]string) {
+	items := make([]cacheVerifyItem, 0, len(entries))
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			break
 		}
-		item := s.verifyPyPIEntry(ctx, entry)
+		item := s.verifyCacheEntry(ctx, entry)
 		items = append(items, item)
 		s.verifyMu.Lock()
 		s.verifyReport.Scanned = len(items)
 		s.verifyMu.Unlock()
 	}
-	classifyPyPIDuplicates(items, entries, currentRoot)
+	classifyVerifyDuplicates(items, entries, roots)
 	var recoverable int64
 	issueTotal := 0
 	for _, item := range items {
@@ -180,18 +221,38 @@ func (s *Server) runPyPIVerify(ctx context.Context, entries []cache.Entry, curre
 	s.verifyMu.Unlock()
 }
 
-func (s *Server) verifyPyPIEntry(ctx context.Context, entry cache.Entry) pypiVerifyItem {
-	info := pypihandler.ParseArtifactURL(entry.SourceURL, entry.Kind)
-	item := pypiVerifyItem{Key: entry.Key, CreatedAt: entry.CreatedAt, Filename: info.Filename, SourceURL: entry.SourceURL, Size: entry.Size}
-	if item.Filename == "" {
-		item.Filename = entry.SourceURL
+// verifyCacheEntry 整文件重算摘要，与「索引声明 > 入库摘要 > 上游声明」中最可信的期望比对。
+func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheVerifyItem {
+	platform := platformOfEntry(entry)
+	name, version, filename, _, _ := localIdentity(platform, entry)
+	if filename == "" {
+		filename = path.Base(entry.SourceURL)
 	}
-	indexDigest := validSHA256(downloader.LookupDigest(entry.SourceURL))
-	storedDigest := validSHA256(entry.Digest)
+	if filename == "." || filename == "/" || filename == "" {
+		filename = entry.Key
+	}
+	item := cacheVerifyItem{
+		Key:        entry.Key,
+		Platform:   platform,
+		Name:       name,
+		Version:    version,
+		CreatedAt:  entry.CreatedAt,
+		Filename:   filename,
+		SourceURL:  entry.SourceURL,
+		Size:       entry.Size,
+	}
+
+	indexDigest := normalizeDigest(downloader.LookupDigest(entry.SourceURL))
+	storedDigest := normalizeDigest(entry.Digest)
+	upstreamDigest := normalizeDigest(entry.UpstreamDigest)
 	item.ExpectedSHA256 = indexDigest
 	if item.ExpectedSHA256 == "" {
 		item.ExpectedSHA256 = storedDigest
 	}
+	if item.ExpectedSHA256 == "" {
+		item.ExpectedSHA256 = upstreamDigest
+	}
+
 	current, file, ok := s.cache.OpenStale(entry.Key)
 	if !ok {
 		item.Status = "missing"
@@ -205,7 +266,11 @@ func (s *Server) verifyPyPIEntry(ctx context.Context, entry cache.Entry) pypiVer
 		item.RecommendedDelete = true
 		return item
 	}
-	h := sha256.New()
+
+	h256 := sha256.New()
+	h512 := sha512.New()
+	h1 := sha1.New()
+	w := io.MultiWriter(h256, h512, h1)
 	buf := make([]byte, 1<<20)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -214,7 +279,7 @@ func (s *Server) verifyPyPIEntry(ctx context.Context, entry cache.Entry) pypiVer
 		}
 		n, err := file.Read(buf)
 		if n > 0 {
-			_, _ = h.Write(buf[:n])
+			_, _ = w.Write(buf[:n])
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -226,19 +291,68 @@ func (s *Server) verifyPyPIEntry(ctx context.Context, entry cache.Entry) pypiVer
 			return item
 		}
 	}
-	item.ActualSHA256 = hex.EncodeToString(h.Sum(nil))
-	switch {
-	case indexDigest != "" && storedDigest != "" && indexDigest != storedDigest:
+	item.ActualSHA256 = hex.EncodeToString(h256.Sum(nil))
+	actual512 := base64.StdEncoding.EncodeToString(h512.Sum(nil))
+	actualSHA1 := hex.EncodeToString(h1.Sum(nil))
+
+	// 不同算法的摘要不能直接比大小；只在两边同算法且值不同时判 reference_conflict
+	if digestConflict(indexDigest, storedDigest) {
 		item.Status = "reference_conflict"
+		return item
+	}
+	switch {
 	case item.ExpectedSHA256 == "":
 		item.Status = "unverified"
-	case item.ActualSHA256 != item.ExpectedSHA256:
+	case digestMatches(item.ExpectedSHA256, item.ActualSHA256, actual512, actualSHA1):
+		item.Status = "valid"
+	default:
 		item.Status = "invalid"
 		item.RecommendedDelete = true
-	default:
-		item.Status = "valid"
 	}
 	return item
+}
+
+// normalizeDigest 保留裸 sha256 hex 与 SRI（sha256-/sha512-）；其它形式视为无摘要。
+func normalizeDigest(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) == 64 {
+		if _, err := hex.DecodeString(value); err == nil {
+			return strings.ToLower(value)
+		}
+		return ""
+	}
+	if strings.HasPrefix(value, "sha256-") || strings.HasPrefix(value, "sha512-") || strings.HasPrefix(value, "sha1:") {
+		return value
+	}
+	return ""
+}
+
+func digestConflict(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if len(a) != 64 || len(b) != 64 {
+		return false
+	}
+	return !strings.EqualFold(a, b)
+}
+
+func digestMatches(expected, actualHex, actual512B64, actualSHA1 string) bool {
+	switch {
+	case strings.HasPrefix(expected, "sha1:"):
+		return strings.TrimPrefix(expected, "sha1:") == actualSHA1
+	case strings.HasPrefix(expected, "sha512-"):
+		return strings.TrimPrefix(expected, "sha512-") == actual512B64
+	case strings.HasPrefix(expected, "sha256-"):
+		raw, err := hex.DecodeString(actualHex)
+		if err != nil {
+			return false
+		}
+		return strings.TrimPrefix(expected, "sha256-") == base64.StdEncoding.EncodeToString(raw)
+	case len(expected) == 64:
+		return strings.EqualFold(expected, actualHex)
+	}
+	return false
 }
 
 func validSHA256(value string) string {
@@ -252,9 +366,11 @@ func validSHA256(value string) string {
 	return value
 }
 
-func classifyPyPIDuplicates(items []pypiVerifyItem, entries []cache.Entry, currentRoot string) {
+// classifyVerifyDuplicates 同模块同 identity（名称/版本/文件名）下按实际内容分组：
+// 内容相同 → 多份副本，只留一份；内容不同 → 标记 content_conflict（不自动删）。
+func classifyVerifyDuplicates(items []cacheVerifyItem, entries []cache.Entry, roots map[string]string) {
 	byKey := make(map[string]cache.Entry, len(entries))
-	byArtifact := map[string][]int{}
+	byIdentity := map[string][]int{}
 	for _, entry := range entries {
 		byKey[entry.Key] = entry
 	}
@@ -262,14 +378,13 @@ func classifyPyPIDuplicates(items []pypiVerifyItem, entries []cache.Entry, curre
 		if items[i].ActualSHA256 == "" || items[i].Status == "invalid" || items[i].Status == "missing" || items[i].Status == "cancelled" {
 			continue
 		}
-		info := pypihandler.ParseArtifactURL(items[i].SourceURL, "package")
-		if info.Name == "" || info.Filename == "" {
+		identity := verifyIdentity(items[i])
+		if identity == "" {
 			continue
 		}
-		identity := strings.ToLower(info.Name + "/" + info.Version + "/" + info.Filename)
-		byArtifact[identity] = append(byArtifact[identity], i)
+		byIdentity[identity] = append(byIdentity[identity], i)
 	}
-	for _, group := range byArtifact {
+	for _, group := range byIdentity {
 		byDigest := map[string][]int{}
 		hasReferenceConflict := false
 		for _, i := range group {
@@ -295,8 +410,9 @@ func classifyPyPIDuplicates(items []pypiVerifyItem, entries []cache.Entry, curre
 				if (x.Status == "valid") != (y.Status == "valid") {
 					return x.Status == "valid"
 				}
-				xCurrent := strings.HasPrefix(x.SourceURL, currentRoot+"/")
-				yCurrent := strings.HasPrefix(y.SourceURL, currentRoot+"/")
+				root := roots[x.Platform]
+				xCurrent := root != "" && strings.HasPrefix(x.SourceURL, root+"/")
+				yCurrent := root != "" && strings.HasPrefix(y.SourceURL, root+"/")
 				if xCurrent != yCurrent {
 					return xCurrent
 				}
@@ -310,6 +426,16 @@ func classifyPyPIDuplicates(items []pypiVerifyItem, entries []cache.Entry, curre
 			}
 		}
 	}
+}
+
+func verifyIdentity(item cacheVerifyItem) string {
+	name := strings.ToLower(strings.TrimSpace(item.Name))
+	version := strings.ToLower(strings.TrimSpace(item.Version))
+	filename := strings.ToLower(strings.TrimSpace(item.Filename))
+	if name == "" && filename == "" {
+		return ""
+	}
+	return item.Platform + "\x00" + name + "\x00" + version + "\x00" + filename
 }
 
 type deleteEntriesRequest struct {
@@ -371,7 +497,7 @@ func (s *Server) pruneVerifyReport(keys []string) {
 	if len(items) == 0 {
 		return
 	}
-	kept := make([]pypiVerifyItem, 0, len(items))
+	kept := make([]cacheVerifyItem, 0, len(items))
 	var recoverable int64
 	issueTotal := 0
 	for _, item := range items {

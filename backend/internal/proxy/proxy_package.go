@@ -49,6 +49,18 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 			downloader.RememberDigest(origURL, sha)
 		}
 	}
+	// 上游没有索引摘要的模块（Maven）：首次回源时拉 .sha256/.sha512 副文件补上，
+	// 之后下载/命中都按同一份摘要校验。
+	if expectedSHA == "" {
+		if seeder, ok := plat.(platform.DigestSeeder); ok {
+			seedCtx, seedCancel := context.WithTimeout(r.Context(), 12*time.Second)
+			if d := seeder.SeedExpectedDigest(seedCtx, origURL, cfg); d != "" {
+				expectedSHA = d
+				downloader.RememberDigestValue(origURL, d)
+			}
+			seedCancel()
+		}
+	}
 
 	// 鉴权+HEAD+占槽准备阶段墙钟上限 60s
 	prepareCtx, prepareCancel := context.WithTimeout(r.Context(), 60*time.Second)

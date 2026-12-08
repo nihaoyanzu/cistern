@@ -128,6 +128,38 @@ func (p *DockerPlatform) PackageCacheIdentity(reqPath, _ string, _ http.Header, 
 	return defaultKey, ""
 }
 
+// ExpectedIndexDigest 返回 manifest 应匹配的内容 sha256：
+// 按 digest 拉取时以路径 digest 为准；按 tag 拉取时用上游 Docker-Content-Digest 头。
+func (p *DockerPlatform) ExpectedIndexDigest(reqPath, _ string, respHeader http.Header) string {
+	if _, dig, ok := dockerhandler.ParseManifestPath(reqPath); ok {
+		if hex := dockerSHA256Hex(dig); hex != "" {
+			return hex
+		}
+	}
+	if respHeader != nil {
+		if hex := dockerSHA256Hex(respHeader.Get("Docker-Content-Digest")); hex != "" {
+			return hex
+		}
+	}
+	return ""
+}
+
+// dockerSHA256Hex 只接受 sha256:<64 hex> 形式；其它算法（sha512 等）不参与校验。
+func dockerSHA256Hex(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	v = strings.TrimPrefix(v, "sha256:")
+	if len(v) != 64 {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return v
+}
+
 func (p *DockerPlatform) DetectIndexContentType(upstreamCT, _ string, body []byte) string {
 	return dockerhandler.DetectManifestContentType(upstreamCT, body)
 }

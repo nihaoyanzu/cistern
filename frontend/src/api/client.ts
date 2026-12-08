@@ -7,8 +7,8 @@ import type {
   PackageDetail,
   PackageListResponse,
   PrefetchResponse,
-  PyPIVerifyKeys,
-  PyPIVerifyReport,
+  CacheVerifyKeys,
+  CacheVerifyReport,
   QueueResponse,
   SystemStats,
   UpdateStatus,
@@ -125,10 +125,18 @@ export const api = {
     return request<QueueResponse>(`/api/v1/queue${qs ? `?${qs}` : ''}`)
   },
   clearCache: () => request<void>('/api/v1/cache', { method: 'DELETE' }),
-  getPyPIVerify: (page = 1, pageSize = 50) => request<PyPIVerifyReport>(`/api/v1/cache/pypi/verify?page=${page}&page_size=${pageSize}&issues=1`),
-  getPyPIVerifyKeys: (suggested = false) => request<PyPIVerifyKeys>(`/api/v1/cache/pypi/verify/keys${suggested ? '?suggested=1' : ''}`),
-  startPyPIVerify: () => request<{ started: boolean; total: number }>('/api/v1/cache/pypi/verify', { method: 'POST' }),
-  cancelPyPIVerify: () => request<{ cancelled: boolean }>('/api/v1/cache/pypi/verify', { method: 'DELETE' }),
+  getCacheVerify: (page = 1, pageSize = 50, platform = '') =>
+    request<CacheVerifyReport>(
+      `/api/v1/cache/verify?page=${page}&page_size=${pageSize}&issues=1${platform ? `&platform=${encodeURIComponent(platform)}` : ''}`,
+    ),
+  getCacheVerifyKeys: (suggested = false) =>
+    request<CacheVerifyKeys>(`/api/v1/cache/verify/keys${suggested ? '?suggested=1' : ''}`),
+  startCacheVerify: (platform = '') =>
+    request<{ started: boolean; total: number; platform?: string }>(
+      `/api/v1/cache/verify${platform ? `?platform=${encodeURIComponent(platform)}` : ''}`,
+      { method: 'POST' },
+    ),
+  cancelCacheVerify: () => request<{ cancelled: boolean }>('/api/v1/cache/verify', { method: 'DELETE' }),
   deletePackages: (platform: string, names: string[]) =>
     request<{ deleted: number; missing: number; packages: number }>('/api/v1/packages/delete', {
       method: 'POST',

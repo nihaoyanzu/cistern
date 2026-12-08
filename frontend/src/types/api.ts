@@ -155,12 +155,16 @@ export interface PackageFile {
   last_access: string
 }
 
-export interface PyPIVerifyItem {
+export interface CacheVerifyItem {
   key: string
+  platform: string
+  name?: string
+  version?: string
   created_at: string
   filename: string
   source_url: string
   size: number
+  /** 可能是 sha256 hex，也可能是 npm 的 SRI（sha512-…/sha256-…） */
   expected_sha256?: string
   actual_sha256?: string
   status: 'valid' | 'invalid' | 'unverified' | 'missing' | 'duplicate' | 'reference_conflict' | 'cancelled'
@@ -170,8 +174,10 @@ export interface PyPIVerifyItem {
   error?: string
 }
 
-export interface PyPIVerifyReport {
+export interface CacheVerifyReport {
   state: 'idle' | 'running' | 'completed' | 'cancelled'
+  /** 本次扫描的平台过滤（空 = 全部模块） */
+  platform?: string
   started_at?: string
   finished_at?: string
   total: number
@@ -180,12 +186,12 @@ export interface PyPIVerifyReport {
   page: number
   page_size: number
   recoverable_bytes: number
-  items: PyPIVerifyItem[]
+  items: CacheVerifyItem[]
 }
 
-export interface PyPIVerifyKeys {
+export interface CacheVerifyKeys {
   state: 'idle' | 'running' | 'completed' | 'cancelled'
-  keys: Pick<PyPIVerifyItem, 'key' | 'created_at' | 'size' | 'recommended_delete'>[]
+  keys: Pick<CacheVerifyItem, 'key' | 'created_at' | 'size' | 'recommended_delete'>[]
   total: number
 }
 

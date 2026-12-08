@@ -62,7 +62,7 @@ func TestPyPIVerifyStartAndCancel(t *testing.T) {
 
 	// 已运行时再次启动 → 409（直接置状态，避免依赖扫描时长）
 	env.srv.verifyMu.Lock()
-	env.srv.verifyReport = pypiVerifyReport{State: "running"}
+	env.srv.verifyReport = cacheVerifyReport{State: "running"}
 	env.srv.verifyMu.Unlock()
 	rec = env.do(t, http.MethodPost, "/api/v1/cache/pypi/verify", "", true)
 	if rec.Code != http.StatusConflict {

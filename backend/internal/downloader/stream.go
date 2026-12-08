@@ -560,6 +560,7 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 		return nil, ct, written, err
 	}
 	committed = true
+	RememberVerifiedFile(entry.FilePath, entry.Digest)
 	return entry, ct, written, nil
 }
 

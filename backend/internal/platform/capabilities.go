@@ -42,6 +42,12 @@ type IndexHeaderDecorator interface {
 	DecorateIndexHeaders(w http.ResponseWriter, body []byte)
 }
 
+// IndexDigestProvider 为索引响应提供上游声明的正文 sha256（如 Docker manifest）。
+// 返回空串表示该索引没有可信摘要（可变索引、纯元数据等），跳过校验。
+type IndexDigestProvider interface {
+	ExpectedIndexDigest(reqPath, targetURL string, respHeader http.Header) string
+}
+
 // PackageKeyer 制品缓存键与可选期望摘要。
 type PackageKeyer interface {
 	// PackageCacheIdentity 返回 cacheKey、expectedSHA256（空表示沿用 LookupDigest）。
@@ -51,6 +57,12 @@ type PackageKeyer interface {
 // PackageHeaderDecorator 制品响应额外头（如 Docker-Distribution-API-Version）。
 type PackageHeaderDecorator interface {
 	DecoratePackageHeaders(w http.ResponseWriter)
+}
+
+// DigestSeeder 可按制品 URL 向上游补拉可信摘要（如 Maven 的 .sha256/.sha512 副文件）。
+// 返回空串表示上游没有可用摘要，调用方跳过校验。
+type DigestSeeder interface {
+	SeedExpectedDigest(ctx context.Context, targetURL string, cfg config.Config) string
 }
 
 // ContentTypeDetector 索引缓存用 Content-Type。

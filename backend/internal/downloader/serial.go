@@ -305,5 +305,6 @@ func (e *Engine) downloadSerialOnce(ctx context.Context, pl *ratelimit.PlatformL
 	}
 	cleanup = false
 	_ = os.Remove(tmp)
-	return &Result{Entry: entry, ContentType: ct, Size: final, FromCache: false, Strategy: strategy}, nil
+		RememberVerifiedFile(entry.FilePath, entry.Digest)
+return &Result{Entry: entry, ContentType: ct, Size: final, FromCache: false, Strategy: strategy}, nil
 }
