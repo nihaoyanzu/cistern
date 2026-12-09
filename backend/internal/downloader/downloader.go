@@ -55,7 +55,11 @@ type Options struct {
 	IdentityETag string
 	// LinkedDigest 上游声明的内容 sha256（HF X-Linked-Etag，即 git LFS oid）；仅用于入库记录与校验器。
 	LinkedDigest string
-	DeleteEpoch  uint64
+	// MutableSource 表示该 URL 的内容会随上游更新变化（如 HF 的 main/revision 分支）。
+	// 这类来源不能用摘要表里的历史摘要当期望值，也不能按 URL 记住本次摘要，
+	// 否则上游正常更新会被误判成哈希不符、下载直接失败。可变性判断由平台层给出。
+	MutableSource bool
+	DeleteEpoch   uint64
 }
 
 type Result struct {

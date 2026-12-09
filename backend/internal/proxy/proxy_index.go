@@ -107,7 +107,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 	}
 
 	// ---------- 3. 全量 GET（无本地条目时）----------
-	status, respHeader, body, getErr := s.dl.ProxyBytes(r.Context(), r.Method, m.TargetURL, headers, r.Body, m.Platform, prefetch)
+	// HEAD 也要走 GET：只发 HEAD 拿不到正文，既无法按上游 digest 校验，
+	// 也算不出正确的 Content-Length / Docker-Content-Digest（Docker 客户端会先 HEAD 再 GET）。
+	proxyMethod := r.Method
+	if proxyMethod == http.MethodHead {
+		proxyMethod = http.MethodGet
+	}
+	status, respHeader, body, getErr := s.dl.ProxyBytes(r.Context(), proxyMethod, m.TargetURL, headers, r.Body, m.Platform, prefetch)
 	// 401：按 WWW-Authenticate 换票后重试一次（对齐 docker 客户端）
 	if getErr == nil && status == http.StatusUnauthorized {
 		if inv, ok := plat.(platform.UpstreamAuthInvalidator); ok {
@@ -116,7 +122,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 		headers.Del("Authorization")
 		if auther, ok := plat.(platform.UpstreamAuther); ok {
 			if err := auther.InjectUpstreamAuth(r.Context(), headers, cfg, r.URL.Path); err == nil {
-				status, respHeader, body, getErr = s.dl.ProxyBytes(r.Context(), r.Method, m.TargetURL, headers, nil, m.Platform, prefetch)
+				status, respHeader, body, getErr = s.dl.ProxyBytes(r.Context(), proxyMethod, m.TargetURL, headers, nil, m.Platform, prefetch)
 			}
 		}
 	}
@@ -155,7 +161,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request, m *router.M
 		return "miss", err
 	}
 	ct := indexContentType(plat, respHeader.Get("Content-Type"), clientAccept, body)
-	if r.Method == http.MethodGet && status >= 200 && status < 300 {
+	if proxyMethod == http.MethodGet && status >= 200 && status < 300 {
 		if _, err := s.cache.PutBytes(cacheKey, body, ct, cfg.Cache.IndexTTLSeconds, cache.Meta{
 			SourceURL:    m.TargetURL,
 			Kind:         "index",

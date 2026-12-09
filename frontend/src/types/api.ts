@@ -164,11 +164,14 @@ export interface CacheVerifyItem {
   filename: string
   source_url: string
   size: number
-  /** 可能是 sha256 hex，也可能是 npm 的 SRI（sha512-…/sha256-…） */
+  /** 可能是 sha256 hex、npm SRI（sha512-…/sha256-…）、maven sha1: 或 PyPI 路径的 blake2b: */
   expected_sha256?: string
   actual_sha256?: string
   status: 'valid' | 'invalid' | 'unverified' | 'missing' | 'duplicate' | 'reference_conflict' | 'cancelled'
   duplicate_of?: string
+  /** 保留的那份副本的文件名 / 源地址，便于核对这份为什么被判重复 */
+  duplicate_name?: string
+  duplicate_source?: string
   content_conflict?: boolean
   recommended_delete?: boolean
   error?: string

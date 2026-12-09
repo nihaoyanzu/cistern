@@ -65,6 +65,15 @@ type DigestSeeder interface {
 	SeedExpectedDigest(ctx context.Context, targetURL string, cfg config.Config) string
 }
 
+// HeadDigestDeriver 用 HEAD 响应推导期望摘要。
+// Hugging Face 对非 LFS 文件返回的 ETag 就是 git blob 对象 ID（sha1），
+// 由此无需 tree 列表或索引即可校验这类小文件。
+// 返回空串表示该响应没有可用摘要；平台自行决定是否把结果长期记住
+// （只有不可变 revision 才能记住，否则上游更新会被旧摘要误判）。
+type HeadDigestDeriver interface {
+	ExpectedDigestFromHead(reqPath, etag string) string
+}
+
 // ContentTypeDetector 索引缓存用 Content-Type。
 type ContentTypeDetector interface {
 	DetectIndexContentType(upstreamCT, accept string, body []byte) string

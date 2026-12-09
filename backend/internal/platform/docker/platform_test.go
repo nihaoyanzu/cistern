@@ -120,9 +120,20 @@ func TestCapabilities(t *testing.T) {
 		t.Fatalf("package api version = %q", got)
 	}
 
-	key, digest := p.PackageCacheIdentity("/v2/library/nginx/blobs/sha256:ABCDEF", "", http.Header{}, "default")
-	if key != "docker:blob:sha256:abcdef" || digest != "abcdef" {
+	sum := strings.Repeat("ab", 32)
+	key, digest := p.PackageCacheIdentity("/v2/library/nginx/blobs/sha256:"+strings.ToUpper(sum), "", http.Header{}, "default")
+	if key != "docker:blob:sha256:"+sum || digest != sum {
 		t.Fatalf("blob identity = %q %q", key, digest)
+	}
+	// 非 sha256 算法不能被当成 sha256 期望值（否则命中/下载会误判哈希不符并删文件）
+	key, digest = p.PackageCacheIdentity("/v2/library/nginx/blobs/sha256:abcdef", "", http.Header{}, "default")
+	if key != "docker:blob:sha256:abcdef" || digest != "" {
+		t.Fatalf("short digest identity = %q %q", key, digest)
+	}
+	sum512 := strings.Repeat("cd", 64)
+	key, digest = p.PackageCacheIdentity("/v2/library/nginx/blobs/sha512:"+sum512, "", http.Header{}, "default")
+	if key != "docker:blob:sha512:"+sum512 || !strings.HasPrefix(digest, "sha512-") {
+		t.Fatalf("sha512 blob identity = %q %q", key, digest)
 	}
 	key, digest = p.PackageCacheIdentity("/v2/library/nginx/manifests/latest", "", http.Header{}, "default")
 	if key != "default" || digest != "" {

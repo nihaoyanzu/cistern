@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nihaoyanzu/cistern/internal/config"
+	"github.com/nihaoyanzu/cistern/internal/downloader"
 )
 
 func TestTextDetection(t *testing.T) {
@@ -130,5 +131,34 @@ func TestTransformIndex(t *testing.T) {
 	res := p.TransformIndex(body, "application/json", cfg, "", "https://huggingface.co/api/models/o/r/tree/main")
 	if len(res.Body) == 0 || res.ETag == "" || res.ContentType == "" {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestExpectedDigestFromHead(t *testing.T) {
+	p := &HuggingFacePlatform{}
+	blob := strings.Repeat("45", 20) // 40 位 git blob 对象 ID
+	// 非 LFS 文件：ETag 即 git blob 对象 ID，用 git-sha1: 前缀区分于普通 sha1(内容)
+	got := p.ExpectedDigestFromHead("/bert-base-uncased/resolve/main/config.json", `"`+blob+`"`)
+	if got != "git-sha1:"+blob {
+		t.Fatalf("digest = %q", got)
+	}
+	// 可变分支（main）不落摘要表：上游内容更新后旧摘要会误判
+	if d := downloader.LookupDigest("https://hf.example/bert-base-uncased/resolve/main/config.json"); d != "" {
+		t.Fatalf("mutable revision remembered: %q", d)
+	}
+	// 固定提交号可以长期记住
+	pinned := "https://hf.example/bert-base-uncased/resolve/" + strings.Repeat("a1", 20) + "/config.json"
+	if got := p.ExpectedDigestFromHead(pinned, blob); got != "git-sha1:"+blob {
+		t.Fatalf("pinned digest = %q", got)
+	}
+	if d := downloader.LookupDigest(pinned); d != "git-sha1:"+blob {
+		t.Fatalf("pinned revision not remembered: %q", d)
+	}
+	// 不是 git blob 形态 / 不是 resolve 路径 → 不猜
+	if got := p.ExpectedDigestFromHead("/bert-base-uncased/resolve/main/config.json", `W/"abc"`); got != "" {
+		t.Fatalf("weak etag accepted: %q", got)
+	}
+	if got := p.ExpectedDigestFromHead("/api/models/bert/tree/main", blob); got != "" {
+		t.Fatalf("non file path accepted: %q", got)
 	}
 }

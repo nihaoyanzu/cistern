@@ -859,7 +859,7 @@ onUnmounted(() => window.clearInterval(verifyPoll))
                     <div class="truncate font-mono text-xs" :title="item.source_url">{{ item.filename }}</div>
                     <div class="truncate text-xs text-muted" :title="item.source_url">{{ item.source_url }}</div>
                   </td>
-                  <td class="text-xs" :title="[item.expected_sha256 && 'expected: ' + item.expected_sha256, item.actual_sha256 && 'actual: ' + item.actual_sha256, item.error].filter(Boolean).join('\n')">{{ t('system.verifyStatuses.' + item.status) }}<span v-if="item.content_conflict" class="text-danger"> · {{ t('system.verifyContentConflict') }}</span></td>
+                  <td class="text-xs" :title="[item.expected_sha256 && 'expected: ' + item.expected_sha256, item.actual_sha256 && 'actual: ' + item.actual_sha256, item.error].filter(Boolean).join('\n')">{{ t('system.verifyStatuses.' + item.status) }}<span v-if="item.duplicate_name" class="text-muted" :title="item.duplicate_source"> · {{ t('system.verifyDuplicateOf', { name: item.duplicate_name }) }}</span><span v-if="item.content_conflict" class="text-danger"> · {{ t('system.verifyContentConflict') }}</span></td>
                   <td class="whitespace-nowrap text-xs">{{ fmtBytes(item.size) }}</td>
                   <td class="text-right">
                     <button class="ui-btn-danger !px-2 !py-1 text-xs" @click="requestDeleteOne(item)">{{ t('common.delete') }}</button>

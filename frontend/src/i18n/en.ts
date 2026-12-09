@@ -503,6 +503,7 @@ export default {
     verifyClearSelection: 'Clear selection',
     verifyStatus: 'Result',
     verifyStatuses: { valid: 'Verified', invalid: 'Hash mismatch', unverified: 'No trusted hash', missing: 'Missing file', duplicate: 'Identical duplicate', reference_conflict: 'Digest reference conflict', cancelled: 'Incomplete' },
+    verifyDuplicateOf: 'duplicate of {name}',
     verifyContentConflict: 'Same name, different content',
     verifyNoIssues: 'No files need attention',
     verifyDeleteConfirm: 'Delete {n} selected entries (about {size})? The list refreshes right after.',

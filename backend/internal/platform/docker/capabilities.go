@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"strings"
@@ -122,8 +123,15 @@ func (p *DockerPlatform) DecoratePackageHeaders(w http.ResponseWriter) {
 
 func (p *DockerPlatform) PackageCacheIdentity(reqPath, _ string, _ http.Header, defaultKey string) (string, string) {
 	if _, dig, ok := dockerhandler.ParseBlobPath(reqPath); ok {
-		hexDig := strings.TrimPrefix(dig, "sha256:")
-		return dockerhandler.BlobCacheKey(dig), hexDig
+		// 路径 digest 就是内容摘要（OCI 内容寻址）：sha256 直接用 hex，
+		// sha512 转成 SRI；其它算法（或不认识的形式）不参与校验，避免拿错摘要把文件删掉。
+		if hex := dockerSHA256Hex(dig); hex != "" {
+			return dockerhandler.BlobCacheKey(dig), hex
+		}
+		if sri := dockerSHA512SRI(dig); sri != "" {
+			return dockerhandler.BlobCacheKey(dig), sri
+		}
+		return dockerhandler.BlobCacheKey(dig), ""
 	}
 	return defaultKey, ""
 }
@@ -158,6 +166,21 @@ func dockerSHA256Hex(v string) string {
 		}
 	}
 	return v
+}
+
+// dockerSHA512SRI 把 sha512:<128 hex> 转成 SRI（sha512-<base64>）。
+// 之前直接把 "sha512:..." 当 sha256 期望值传下去，命中/下载都会被判成哈希不符并删文件。
+func dockerSHA512SRI(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	v = strings.TrimPrefix(v, "sha512:")
+	if len(v) != 128 {
+		return ""
+	}
+	raw, err := hex.DecodeString(v)
+	if err != nil {
+		return ""
+	}
+	return "sha512-" + base64.StdEncoding.EncodeToString(raw)
 }
 
 func (p *DockerPlatform) DetectIndexContentType(upstreamCT, _ string, body []byte) string {

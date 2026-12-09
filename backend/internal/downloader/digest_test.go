@@ -194,14 +194,20 @@ func TestPruneRememberedDigests(t *testing.T) {
 	pruneRememberedDigests()
 	n := 0
 	digests.Range(func(_, _ any) bool { n++; return true })
+	// 一次削到 80%（留出滞后区间，避免刚削完又被新条目顶到上限反复整表排序）
+	want := maxRememberedDigests * 4 / 5
 	if n > maxRememberedDigests {
 		t.Fatalf("prune left %d entries, want <= %d", n, maxRememberedDigests)
 	}
-	if n < maxRememberedDigests-10 {
-		t.Fatalf("prune removed too many: %d", n)
+	if n < want-10 || n > want+10 {
+		t.Fatalf("prune left %d entries, want about %d", n, want)
 	}
 	if digestCount.Load() != int64(n) {
 		t.Fatalf("digestCount = %d, actual = %d", digestCount.Load(), n)
+	}
+	// 保留的是最新见过的条目
+	if got := LookupDigest("https://x/prune/a/0"); got != "" {
+		t.Fatalf("oldest entry survived prune: %q", got)
 	}
 }
 
@@ -262,13 +268,13 @@ func TestVerifyAndRemember(t *testing.T) {
 	}
 	opt := Options{URL: "https://x/verify"}
 	// 未期望摘要 → 直接通过
-	if err := verifyAndRemember(path, opt); err != nil {
-		t.Fatal(err)
+	if sum, err := verifyAndRemember(path, opt); err != nil || sum != "" {
+		t.Fatalf("no expected digest: sum=%q err=%v", sum, err)
 	}
 	// hex 匹配
 	opt.ExpectedSHA256 = hexSum
-	if err := verifyAndRemember(path, opt); err != nil {
-		t.Fatalf("hex verify = %v", err)
+	if got, err := verifyAndRemember(path, opt); err != nil || got != hexSum {
+		t.Fatalf("hex verify = %q, %v", got, err)
 	}
 	if got := LookupDigest("https://x/verify"); got != hexSum {
 		t.Fatalf("remembered = %q", got)
@@ -279,7 +285,7 @@ func TestVerifyAndRemember(t *testing.T) {
 		t.Fatal(err)
 	}
 	opt.ExpectedSHA256 = strings.Repeat("0", 64)
-	if err := verifyAndRemember(path2, opt); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, err := verifyAndRemember(path2, opt); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("mismatch = %v", err)
 	}
 	if _, err := os.Stat(path2); !os.IsNotExist(err) {
@@ -287,7 +293,7 @@ func TestVerifyAndRemember(t *testing.T) {
 	}
 	// 文件不存在 → 报错
 	opt.ExpectedSHA256 = hexSum
-	if err := verifyAndRemember(filepath.Join(t.TempDir(), "nope"), opt); err == nil {
+	if _, err := verifyAndRemember(filepath.Join(t.TempDir(), "nope"), opt); err == nil {
 		t.Fatal("missing file verified")
 	}
 }

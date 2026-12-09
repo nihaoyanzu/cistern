@@ -16,8 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/blake2b"
+
 	"github.com/nihaoyanzu/cistern/internal/cache"
 	"github.com/nihaoyanzu/cistern/internal/downloader"
+	"github.com/nihaoyanzu/cistern/internal/gitsha1"
 )
 
 func TestPyPIVerifyDetectsCorruptStoredFile(t *testing.T) {
@@ -359,5 +362,139 @@ func TestVerifyCacheEntrySupportsSHA1Reference(t *testing.T) {
 	item := server.verifyCacheEntry(context.Background(), *entry)
 	if item.Status != "valid" || !strings.HasPrefix(item.ExpectedSHA256, "sha1:") {
 		t.Fatalf("sha1 verify item = %#v", item)
+	}
+}
+
+func TestVerifyCacheEntryUsesPyPIPathBlake2b(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte("pypi content-addressed wheel")
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.Write(data)
+	pathSum := hex.EncodeToString(h.Sum(nil))
+	src := "http://mirrors.aliyun.com/pypi/packages/" + pathSum[0:2] + "/" + pathSum[2:4] + "/" + pathSum[4:] + "/demo-1.0-py3-none-any.whl"
+	file := filepath.Join(t.TempDir(), "demo.whl")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟「客户端没经过 /simple 索引」：条目无入库摘要，digests 表也没有记录
+	entry, err := manager.Put("pypi:pkg:demo", file, "application/octet-stream", 0, cache.Meta{
+		SourceURL: src,
+		Kind:      "package",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	item := server.verifyCacheEntry(context.Background(), *entry)
+	if item.Status != "valid" || item.ExpectedSHA256 != "blake2b:"+pathSum {
+		t.Fatalf("path digest verify item = %#v", item)
+	}
+
+	// 内容被篡改时必须报 invalid 并建议删除
+	if err := os.WriteFile(entry.FilePath, []byte("corrupted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	item = server.verifyCacheEntry(context.Background(), *entry)
+	if item.Status != "invalid" || !item.RecommendedDelete {
+		t.Fatalf("corrupt content-addressed file = %#v", item)
+	}
+}
+
+func TestVerifyCacheEntryBackfillsMissingDigest(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte("scan should backfill the digest")
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.Write(data)
+	pathSum := hex.EncodeToString(h.Sum(nil))
+	src := "http://mirrors.aliyun.com/pypi/packages/" + pathSum[0:2] + "/" + pathSum[2:4] + "/" + pathSum[4:] + "/demo-2.0-py3-none-any.whl"
+	file := filepath.Join(t.TempDir(), "demo2.whl")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := manager.Put("pypi:pkg:demo2", file, "application/octet-stream", 0, cache.Meta{
+		SourceURL: src,
+		Kind:      "package",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "valid" {
+		t.Fatalf("status = %q", item.Status)
+	}
+	// 扫描通过后应把 sha256 回填进条目，下次命中/扫描不必再依赖路径或索引
+	updated, ok := manager.Get(entry.Key)
+	if !ok || updated.Digest == "" {
+		t.Fatalf("digest not backfilled: %#v", updated)
+	}
+	sum := sha256.Sum256(data)
+	if updated.Digest != hex.EncodeToString(sum[:]) {
+		t.Fatalf("backfilled digest = %q", updated.Digest)
+	}
+	// 回填后即使路径摘要算不出来（例如换了私有源布局），扫描依旧是 valid
+	again := *updated
+	again.SourceURL = "https://private.example/packages/demo2.whl"
+	if item := server.verifyCacheEntry(context.Background(), again); item.Status != "valid" {
+		t.Fatalf("verify after backfill = %#v", item)
+	}
+}
+
+func TestVerifyCacheEntryGitSHA1HeadDigest(t *testing.T) {
+	manager, err := cache.New(t.TempDir(), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	data := []byte(`{"hidden_size":768}`)
+	file := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blobID, err := gitsha1.File(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// HF 非 LFS 文件：下载时由上游 ETag 得到 git blob 对象 ID，落成 UpstreamDigest
+	entry, err := manager.Put("hf:pkg:cfg", file, "application/json", 0, cache.Meta{
+		SourceURL:      "https://hf.example/bert/resolve/main/config.json",
+		Kind:           "package",
+		UpstreamDigest: "git-sha1:" + blobID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cache: manager}
+	if item := server.verifyCacheEntry(context.Background(), *entry); item.Status != "valid" {
+		t.Fatalf("status = %q (%s)", item.Status, item.Error)
+	}
+	// 内容被改后必须判 invalid（git 对象头参与计算，普通 sha1 换不来这个结论）
+	tampered := filepath.Join(t.TempDir(), "tampered.json")
+	if err := os.WriteFile(tampered, []byte(`{"hidden_size":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad, err := manager.Put("hf:pkg:cfg2", tampered, "application/json", 0, cache.Meta{
+		SourceURL:      "https://hf.example/bert/resolve/main/config2.json",
+		Kind:           "package",
+		UpstreamDigest: "git-sha1:" + blobID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if item := server.verifyCacheEntry(context.Background(), *bad); item.Status != "invalid" {
+		t.Fatalf("tampered status = %q", item.Status)
 	}
 }

@@ -487,17 +487,23 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 
 	notifyProgress(opt, size, size)
 	opt.resolveExpectedDigest()
-	if err := verifyAndRemember(tmp, opt); err != nil {
+	sum, err := verifyAndRemember(tmp, opt)
+	if err != nil {
 		return nil, &FailError{Code: CodeDigestMismatch, Msg: err.Error(), Class: ClassContentChanged, Cause: errDigestMismatch}
+	}
+	digest, digestTrusted := opt.ExpectedSHA256, strings.TrimSpace(opt.ExpectedSHA256) != ""
+	if sum != "" {
+		// 入库统一用 sha256（blake2b / sha1 / SRI 期望也一样）
+		digest, digestTrusted = sum, true
 	}
 
 	repoCommit, _, _ := HubFileMetaFrom(ctx).snapshot()
 	entry, err := e.cache.Put(opt.CacheKey, tmp, ct, opt.TTLSeconds, cache.Meta{
 		SourceURL:      opt.metaSource(),
 		Kind:           opt.metaKind(),
-		Digest:         opt.ExpectedSHA256,
-		UpstreamDigest: opt.LinkedDigest,
-		DigestTrusted:  strings.TrimSpace(opt.ExpectedSHA256) != "", // verifyAndRemember 已校验
+		Digest:         digest,
+		UpstreamDigest: opt.upstreamDigestForMeta(),
+		DigestTrusted:  digestTrusted,
 		DeleteEpoch:    opt.DeleteEpoch,
 		GuardDelete:    true,
 		UpstreamETag:   opt.IdentityETag,
@@ -508,8 +514,8 @@ func (e *Engine) downloadOnce(ctx context.Context, pl *ratelimit.PlatformLimiter
 	}
 	_ = e.cache.ClearChunks(chunkIdentity)
 	_ = os.Remove(tmp)
-		RememberVerifiedFile(entry.FilePath, entry.Digest)
-return &Result{Entry: entry, ContentType: ct, Size: size, FromCache: false, Strategy: "parallel"}, nil
+	RememberVerifiedFile(entry.FilePath, entry.Digest)
+	return &Result{Entry: entry, ContentType: ct, Size: size, FromCache: false, Strategy: "parallel"}, nil
 }
 
 func (e *Engine) tryAuthRefresh(ctx context.Context, opt *Options, challenge http.Header) error {

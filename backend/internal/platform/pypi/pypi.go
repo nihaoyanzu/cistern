@@ -3,6 +3,7 @@ package pypi
 
 import (
 	"bytes"
+	"context"
 	"strings"
 
 	"github.com/nihaoyanzu/cistern/internal/config"
@@ -19,6 +20,17 @@ func init() {
 type PyPIPlatform struct{}
 
 func (p *PyPIPlatform) Name() string { return "pypi" }
+
+// SeedExpectedDigest 用内容寻址路径里的 blake2b-256 作为期望摘要。
+// PyPI 文件地址 /packages/ab/cd/<60 hex>/file 的目录就是内容哈希，
+// 因此即使客户端没经过 /simple 索引（pip 本地 HTTP 缓存、按 URL 直装、清过索引缓存），
+// 也能在下载、命中与事后扫描时校验文件，不再落成「无可信哈希」。
+func (p *PyPIPlatform) SeedExpectedDigest(_ context.Context, targetURL string, _ config.PlatformConfig) string {
+	if d, ok := pypihandler.PathContentDigest(targetURL); ok {
+		return d
+	}
+	return ""
+}
 
 func (p *PyPIPlatform) Route(path string, cfg config.PlatformConfig) *router.Match {
 	return MatchPyPI(path, Routes{

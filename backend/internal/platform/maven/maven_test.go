@@ -32,10 +32,18 @@ func TestMatchPackageUsesFileUpstream(t *testing.T) {
 		t.Fatalf("flags = %+v", m)
 	}
 
-	for _, extra := range []string{"-sources.jar", ".pom", ".jar.sha1"} {
+	for _, extra := range []string{"-sources.jar", ".pom"} {
 		path := "/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0" + extra
 		if m := MatchMaven(path, routes()); m == nil || m.Strategy != router.StrategyParallel {
 			t.Errorf("%q not routed as package: %+v", path, m)
+		}
+	}
+	// 校验副文件按索引缓存：它们自身没有可信摘要，不能当制品入库
+	for _, extra := range []string{".jar.sha1", ".pom.sha1", ".jar.sha256", ".jar.md5"} {
+		path := "/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0" + extra
+		m := MatchMaven(path, routes())
+		if m == nil || m.Strategy != router.StrategyProxy || !m.IsIndex {
+			t.Errorf("%q not routed as checksum metadata: %+v", path, m)
 		}
 	}
 }

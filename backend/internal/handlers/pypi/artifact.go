@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
+
+	"github.com/nihaoyanzu/cistern/internal/contentaddr"
 )
 
 // ArtifactInfo 从发行文件名 / URL 解析出的包信息
@@ -119,6 +121,14 @@ func looksLikeContentHash(s string) bool {
 		}
 	}
 	return true
+}
+
+// PathContentDigest 从 PyPI 内容寻址下载地址提取 blake2b-256 摘要。
+// warehouse 用 /packages/<ab>/<cd>/<60 hex>/<filename> 布局做内容寻址，镜像站沿用；
+// 这段路径本身就是文件内容的 blake2b-256，不依赖索引页面即可当可信期望参与校验。
+// 返回 "blake2b:<64 hex>"，不是该布局（或 .metadata 附属文件）时返回 ok=false。
+func PathContentDigest(raw string) (string, bool) {
+	return contentaddr.Digest(raw)
 }
 
 // IsPackageArtifactPath 判断是否为发行文件路径（拒绝镜像站 HTML 目录页）。

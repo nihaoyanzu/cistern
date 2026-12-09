@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nihaoyanzu/cistern/internal/cache"
+	"github.com/nihaoyanzu/cistern/internal/gitsha1"
 )
 
 // 命中校验记忆：缓存条目的 filePath -> 已算过的摘要 + (size, mtime) 指纹。
@@ -18,6 +19,7 @@ import (
 // 大 wheel / Docker 大层每次命中都要把整个文件读一遍（实测 300MB ≈ 150ms）。
 var verifiedFiles sync.Map // path -> verifiedFile
 var verifiedCount atomic.Int64
+
 // digestComputeCount 统计真正落到磁盘的重算次数（测试用）。
 var digestComputeCount atomic.Int64
 
@@ -30,6 +32,8 @@ type verifiedFile struct {
 	sha256B64 string // SRI sha256-… 的 base64
 	sha512B64 string // SRI sha512-… 的 base64
 	sha1Hex   string // Maven .sha1 副文件
+	blake2Hex string // PyPI 内容寻址路径的 blake2b-256
+	gitSha1   string // HF 非 LFS 文件的 git blob 对象 ID
 	at        time.Time
 }
 
@@ -152,6 +156,38 @@ func CachedMatchesDigest(entry *cache.Entry, expected string) bool {
 			return false
 		}
 		return memo.sha1Hex == want
+	case strings.HasPrefix(expected, "blake2b:"):
+		want := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(expected, "blake2b:")))
+		if want == "" {
+			return false
+		}
+		if !memoOK || memo.blake2Hex == "" {
+			digestComputeCount.Add(1)
+			sum, err := fileBlake2bHex(entry.FilePath)
+			if err != nil {
+				return false
+			}
+			memo.blake2Hex = sum
+			memo.size, memo.modNS = size, modNS
+			storeVerified(entry.FilePath, memo)
+		}
+		return memo.blake2Hex == want
+	case strings.HasPrefix(expected, "git-sha1:"):
+		want := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(expected, "git-sha1:")))
+		if want == "" {
+			return false
+		}
+		if !memoOK || memo.gitSha1 == "" {
+			digestComputeCount.Add(1)
+			sum, err := gitsha1.File(entry.FilePath)
+			if err != nil {
+				return false
+			}
+			memo.gitSha1 = sum
+			memo.size, memo.modNS = size, modNS
+			storeVerified(entry.FilePath, memo)
+		}
+		return memo.gitSha1 == want
 	case len(expected) == 64 && isHex64(expected):
 		expected = strings.ToLower(expected)
 		if entry.Digest != "" && !strings.EqualFold(entry.Digest, expected) {

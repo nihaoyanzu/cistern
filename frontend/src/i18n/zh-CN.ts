@@ -503,6 +503,7 @@ export default {
     verifyClearSelection: '清空选择',
     verifyStatus: '结果',
     verifyStatuses: { valid: '已校验', invalid: '哈希不符', unverified: '无可信哈希', missing: '文件缺失', duplicate: '内容重复', reference_conflict: '哈希来源冲突', cancelled: '未完成' },
+    verifyDuplicateOf: '重复于 {name}',
     verifyContentConflict: '同名文件内容不同',
     verifyNoIssues: '没有发现需要处理的文件',
     verifyDeleteConfirm: '确认删除选中的 {n} 项（约 {size}）？删除后列表立即刷新。',

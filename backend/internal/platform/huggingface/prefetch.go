@@ -113,13 +113,28 @@ func (p *HuggingFacePlatform) ExpandPrefetchItem(env platform.PrefetchExpandEnv,
 	if err != nil {
 		return nil, fmt.Errorf("hf tree parse: %w", err)
 	}
+	// tree 里的 oid 就是内容摘要：LFS 文件是 sha256，普通文件是 git blob 对象 ID。
+	// 记下来，预取下载时即可校验，不必等 X-Linked-Etag（非 LFS 文件根本没有）。
+	digests := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if d, ok := hfhandler.EntryDigest(e); ok {
+			digests[e.Path] = d
+		}
+	}
 	files := hfhandler.FilePathsFromTree(entries)
 	urls := make([]string, 0, len(files))
 	for _, fp := range files {
 		if !hfhandler.MatchesFileSelector(fp, selector) {
 			continue
 		}
-		urls = append(urls, hfhandler.ResolveFileURL(fileUp, ref.RepoType, ref.ID, ref.Revision, fp))
+		u := hfhandler.ResolveFileURL(fileUp, ref.RepoType, ref.ID, ref.Revision, fp)
+		// 只有钉死在提交号上的 revision 才能记住摘要：main 等分支会随上游更新变化，
+		// 记住旧摘要会让下一次正常更新被误判成哈希不符。LFS 文件的 oid 是 sha256，
+		// 非 LFS 的 git blob ID 交给下载时的 HEAD ETag 兜底，这里都不落表。
+		if d := digests[fp]; len(d) == 64 && u != "" && hfhandler.PinnedRevision(ref.Revision) {
+			env.Backend.RememberDigest(u, d)
+		}
+		urls = append(urls, u)
 	}
 	if len(urls) == 0 && selector != "" {
 		return nil, fmt.Errorf("hf file not found: %s", selector)

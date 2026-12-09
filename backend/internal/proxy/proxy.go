@@ -17,6 +17,7 @@ import (
 	"github.com/nihaoyanzu/cistern/internal/cache"
 	"github.com/nihaoyanzu/cistern/internal/config"
 	"github.com/nihaoyanzu/cistern/internal/downloader"
+	dockerhandler "github.com/nihaoyanzu/cistern/internal/handlers/docker"
 	npmhandler "github.com/nihaoyanzu/cistern/internal/handlers/npm"
 	pypihandler "github.com/nihaoyanzu/cistern/internal/handlers/pypi"
 	"github.com/nihaoyanzu/cistern/internal/metrics"
@@ -97,6 +98,21 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	m := mr.Match
 	pcfg := cfg.Platforms[mr.Platform.Name()]
+
+	// OCI 1.1 的 referrers 索引是可选项（签名/SBOM 引用）。镜像站不保存这类引用，
+	// 上游通常也要求额外的 token scope；直接回 404 让 docker/containerd 继续拉取，
+	// 否则一个可选请求 502 会把整个 pull 打断。
+	if m.Platform == "docker" && dockerhandler.IsReferrersPath(reqPath) {
+		body := []byte(`{"errors":[{"code":"MANIFEST_UNKNOWN","message":"referrers are not served by this mirror"}]}`)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusNotFound)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(body)
+		}
+		return
+	}
 
 	if m.ReadOnly {
 		switch r.Method {

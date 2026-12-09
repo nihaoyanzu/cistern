@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"net/http"
 	"path"
@@ -16,8 +17,13 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/blake2b"
+
 	"github.com/nihaoyanzu/cistern/internal/cache"
 	"github.com/nihaoyanzu/cistern/internal/downloader"
+	"github.com/nihaoyanzu/cistern/internal/gitsha1"
+	mavenhandler "github.com/nihaoyanzu/cistern/internal/handlers/maven"
+	pypihandler "github.com/nihaoyanzu/cistern/internal/handlers/pypi"
 )
 
 // cacheVerifyItem 单条缓存文件的校验结果。字段名沿用 PyPI 时期的 JSON，
@@ -35,6 +41,8 @@ type cacheVerifyItem struct {
 	ActualSHA256      string    `json:"actual_sha256,omitempty"`
 	Status            string    `json:"status"` // valid | invalid | unverified | missing | duplicate | reference_conflict
 	DuplicateOf       string    `json:"duplicate_of,omitempty"`
+	DuplicateName     string    `json:"duplicate_name,omitempty"`
+	DuplicateSource   string    `json:"duplicate_source,omitempty"`
 	ContentConflict   bool      `json:"content_conflict,omitempty"`
 	RecommendedDelete bool      `json:"recommended_delete,omitempty"`
 	Error             string    `json:"error,omitempty"`
@@ -142,6 +150,15 @@ func (s *Server) startCacheVerify(w http.ResponseWriter, r *http.Request) {
 		if entry.Kind != "package" {
 			continue
 		}
+		// 校验副文件（.sha1/.md5/.sha256/.sha512）自身没有可信摘要，
+		// 历史版本可能把它们当制品缓存过；扫描时直接跳过，避免报成"无可信哈希"。
+		_, _, sumName, _, _ := localIdentity(platformOfEntry(entry), entry)
+		if sumName == "" {
+			sumName = path.Base(entry.SourceURL)
+		}
+		if mavenhandler.IsChecksumPath("/" + sumName) {
+			continue
+		}
 		if platform != "" && platformOfEntry(entry) != platform {
 			continue
 		}
@@ -232,14 +249,14 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 		filename = entry.Key
 	}
 	item := cacheVerifyItem{
-		Key:        entry.Key,
-		Platform:   platform,
-		Name:       name,
-		Version:    version,
-		CreatedAt:  entry.CreatedAt,
-		Filename:   filename,
-		SourceURL:  entry.SourceURL,
-		Size:       entry.Size,
+		Key:       entry.Key,
+		Platform:  platform,
+		Name:      name,
+		Version:   version,
+		CreatedAt: entry.CreatedAt,
+		Filename:  filename,
+		SourceURL: entry.SourceURL,
+		Size:      entry.Size,
 	}
 
 	indexDigest := normalizeDigest(downloader.LookupDigest(entry.SourceURL))
@@ -251,6 +268,13 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 	}
 	if item.ExpectedSHA256 == "" {
 		item.ExpectedSHA256 = upstreamDigest
+	}
+	// PyPI 下载地址 /packages/ab/cd/<60 hex>/ 的目录就是文件内容的 blake2b-256。
+	// 索引摘要没学到（客户端走本地索引缓存/直链下载）时，它仍能证伪损坏文件。
+	if item.ExpectedSHA256 == "" && platform == "pypi" {
+		if d, ok := pypihandler.PathContentDigest(entry.SourceURL); ok {
+			item.ExpectedSHA256 = d
+		}
 	}
 
 	current, file, ok := s.cache.OpenStale(entry.Key)
@@ -270,7 +294,23 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 	h256 := sha256.New()
 	h512 := sha512.New()
 	h1 := sha1.New()
-	w := io.MultiWriter(h256, h512, h1)
+	writers := []io.Writer{h256, h512, h1}
+	var blake hash.Hash
+	if strings.HasPrefix(item.ExpectedSHA256, "blake2b:") {
+		if b, err := blake2b.New256(nil); err == nil {
+			blake = b
+			writers = append(writers, blake)
+		}
+	}
+	// HF 非 LFS 文件的期望摘要是 git blob 对象 ID：先写对象头，再写正文
+	var hgit hash.Hash
+	if strings.HasPrefix(item.ExpectedSHA256, "git-sha1:") {
+		g := sha1.New()
+		gitsha1.WriteHeader(g, current.Size)
+		hgit = g
+		writers = append(writers, g)
+	}
+	w := io.MultiWriter(writers...)
 	buf := make([]byte, 1<<20)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -294,6 +334,14 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 	item.ActualSHA256 = hex.EncodeToString(h256.Sum(nil))
 	actual512 := base64.StdEncoding.EncodeToString(h512.Sum(nil))
 	actualSHA1 := hex.EncodeToString(h1.Sum(nil))
+	actualBlake := ""
+	if blake != nil {
+		actualBlake = hex.EncodeToString(blake.Sum(nil))
+	}
+	actualGitSHA1 := ""
+	if hgit != nil {
+		actualGitSHA1 = hex.EncodeToString(hgit.Sum(nil))
+	}
 
 	// 不同算法的摘要不能直接比大小；只在两边同算法且值不同时判 reference_conflict
 	if digestConflict(indexDigest, storedDigest) {
@@ -303,8 +351,9 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 	switch {
 	case item.ExpectedSHA256 == "":
 		item.Status = "unverified"
-	case digestMatches(item.ExpectedSHA256, item.ActualSHA256, actual512, actualSHA1):
+	case digestMatches(item.ExpectedSHA256, item.ActualSHA256, actual512, actualSHA1, actualBlake, actualGitSHA1):
 		item.Status = "valid"
+		s.backfillVerifiedDigest(platform, entry, indexDigest, storedDigest, item.ActualSHA256)
 	default:
 		item.Status = "invalid"
 		item.RecommendedDelete = true
@@ -312,7 +361,26 @@ func (s *Server) verifyCacheEntry(ctx context.Context, entry cache.Entry) cacheV
 	return item
 }
 
-// normalizeDigest 保留裸 sha256 hex 与 SRI（sha256-/sha512-）；其它形式视为无摘要。
+// backfillVerifiedDigest 把「本次扫描已用可信期望校验通过」的 sha256 写回条目，
+// 下次命中校验/扫描/跨源复用即可直接用，不必再依赖索引页或内容寻址路径。
+// 只补空值，不覆盖已有摘要，避免把历史校验结果改写掉。
+func (s *Server) backfillVerifiedDigest(platform string, entry cache.Entry, indexDigest, storedDigest, actual string) {
+	if s.cache == nil || actual == "" || storedDigest != "" {
+		return
+	}
+	if err := s.cache.SetDigest(entry.Key, actual); err != nil {
+		return
+	}
+	// 内容寻址 URL 的内容不会变，可以把 sha256 记进摘要表，换镜像后直接复用同一份文件；
+	// HF/npm 等可变 URL 不这么做，否则上游更新会被旧摘要误判成哈希不符。
+	if platform == "pypi" && indexDigest == "" {
+		if _, ok := pypihandler.PathContentDigest(entry.SourceURL); ok {
+			downloader.RememberDigest(entry.SourceURL, actual)
+		}
+	}
+}
+
+// normalizeDigest 保留裸 sha256 hex、SRI（sha256-/sha512-）与 sha1:/blake2b: 前缀；其它形式视为无摘要。
 func normalizeDigest(value string) string {
 	value = strings.TrimSpace(value)
 	if len(value) == 64 {
@@ -321,7 +389,10 @@ func normalizeDigest(value string) string {
 		}
 		return ""
 	}
-	if strings.HasPrefix(value, "sha256-") || strings.HasPrefix(value, "sha512-") || strings.HasPrefix(value, "sha1:") {
+	lower := strings.ToLower(value)
+	if strings.HasPrefix(value, "sha256-") || strings.HasPrefix(value, "sha512-") ||
+		strings.HasPrefix(lower, "sha1:") || strings.HasPrefix(lower, "blake2b:") ||
+		strings.HasPrefix(lower, "git-sha1:") {
 		return value
 	}
 	return ""
@@ -337,10 +408,15 @@ func digestConflict(a, b string) bool {
 	return !strings.EqualFold(a, b)
 }
 
-func digestMatches(expected, actualHex, actual512B64, actualSHA1 string) bool {
+func digestMatches(expected, actualHex, actual512B64, actualSHA1, actualBlake2b, actualGitSHA1 string) bool {
 	switch {
-	case strings.HasPrefix(expected, "sha1:"):
-		return strings.TrimPrefix(expected, "sha1:") == actualSHA1
+	case strings.HasPrefix(strings.ToLower(expected), "git-sha1:"):
+		// git blob 对象 ID：sha1("blob <size>\0" + 内容)，与普通 sha1(内容) 不同
+		return strings.EqualFold(strings.TrimPrefix(strings.ToLower(expected), "git-sha1:"), actualGitSHA1)
+	case strings.HasPrefix(strings.ToLower(expected), "sha1:"):
+		return strings.EqualFold(strings.TrimPrefix(strings.ToLower(expected), "sha1:"), actualSHA1)
+	case strings.HasPrefix(strings.ToLower(expected), "blake2b:"):
+		return strings.EqualFold(strings.TrimPrefix(strings.ToLower(expected), "blake2b:"), actualBlake2b)
 	case strings.HasPrefix(expected, "sha512-"):
 		return strings.TrimPrefix(expected, "sha512-") == actual512B64
 	case strings.HasPrefix(expected, "sha256-"):
@@ -418,10 +494,12 @@ func classifyVerifyDuplicates(items []cacheVerifyItem, entries []cache.Entry, ro
 				}
 				return byKey[x.Key].LastAccess.After(byKey[y.Key].LastAccess)
 			})
-			keeper := items[equal[0]].Key
+			keeper := items[equal[0]]
 			for _, i := range equal[1:] {
 				items[i].Status = "duplicate"
-				items[i].DuplicateOf = keeper
+				items[i].DuplicateOf = keeper.Key
+				items[i].DuplicateName = keeper.Filename
+				items[i].DuplicateSource = keeper.SourceURL
 				items[i].RecommendedDelete = true
 			}
 		}

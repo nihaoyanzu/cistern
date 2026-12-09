@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/nihaoyanzu/cistern/internal/config"
+	"github.com/nihaoyanzu/cistern/internal/downloader"
+	"github.com/nihaoyanzu/cistern/internal/gitsha1"
 	hfhandler "github.com/nihaoyanzu/cistern/internal/handlers/huggingface"
 )
 
@@ -30,4 +32,25 @@ func (p *HuggingFacePlatform) PackageCacheIdentity(_, targetURL string, reqHeade
 
 func (p *HuggingFacePlatform) DetectIndexContentType(upstreamCT, _ string, body []byte) string {
 	return hfhandler.DetectContentType("", upstreamCT, body)
+}
+
+// ExpectedDigestFromHead 用上游 ETag 推导期望摘要。
+// HF 对非 LFS 文件返回的 ETag 是 git blob 对象 ID（40 位 sha1），
+// 对 LFS/Xet 文件则是 CAS 哈希、不能当内容摘要——那种情况已经由 X-Linked-Etag 覆盖，
+// 调用方也只在没有 LinkedDigest 时才会问到这里。
+func (p *HuggingFacePlatform) ExpectedDigestFromHead(reqPath, etag string) string {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(etag), `"`))
+	if !gitsha1.Valid(h) {
+		return ""
+	}
+	ref, file, ok := hfhandler.ParseFileURL(reqPath)
+	if !ok || file == "" {
+		return ""
+	}
+	d := "git-sha1:" + h
+	// 只有固定在提交号上的 revision 才能长期记住摘要；main 等可变分支每次以 HEAD 为准。
+	if hfhandler.PinnedRevision(ref.Revision) {
+		downloader.RememberDigestValue(reqPath, d)
+	}
+	return d
 }

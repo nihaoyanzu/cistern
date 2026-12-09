@@ -12,6 +12,7 @@ import (
 	"github.com/nihaoyanzu/cistern/internal/cache"
 	"github.com/nihaoyanzu/cistern/internal/config"
 	"github.com/nihaoyanzu/cistern/internal/downloader"
+	hfhandler "github.com/nihaoyanzu/cistern/internal/handlers/huggingface"
 	pypihandler "github.com/nihaoyanzu/cistern/internal/handlers/pypi"
 	"github.com/nihaoyanzu/cistern/internal/platform"
 	"github.com/nihaoyanzu/cistern/internal/router"
@@ -39,7 +40,20 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 	origURL := m.TargetURL
 	headers := platform.FilterRequestHeaders(r.Header)
 	cacheKey := cache.KeyFromURL(origURL)
-	expectedSHA := downloader.LookupDigest(origURL)
+	// 可变来源（HF 的 main/revision 等分支）：内容会随上游更新变化，
+	// 既不能沿用摘要表里的历史摘要，也不能把本次摘要按 URL 记住。
+	mutableSource := false
+	if m.Platform == "huggingface" {
+		if ref, _, ok := hfhandler.ParseFileURL(origURL); ok {
+			mutableSource = !hfhandler.PinnedRevision(ref.Revision)
+		} else {
+			mutableSource = true
+		}
+	}
+	expectedSHA := ""
+	if !mutableSource {
+		expectedSHA = downloader.LookupDigest(origURL)
+	}
 
 	if keyer, ok := plat.(platform.PackageKeyer); ok {
 		key, sha := keyer.PackageCacheIdentity(r.URL.Path, origURL, r.Header, cacheKey)
@@ -128,14 +142,17 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		}
 	}
 
-	var headLinkedDigest string
+	var headLinkedDigest, headETag string
 	headProbe := func() (int64, string, string, *downloader.HubFileMeta, error) {
 		headCtx, headCancel := context.WithTimeout(prepareCtx, 15*time.Second)
 		defer headCancel()
 		headCtx, meta := downloader.WithHubFileMeta(headCtx)
-		size, ct, u, linked, err := s.dl.HeadProbe(headCtx, origURL, headers)
+		size, ct, u, linked, etag, err := s.dl.HeadProbeMeta(headCtx, origURL, headers)
 		if linked != "" {
 			headLinkedDigest = linked
+		}
+		if etag != "" {
+			headETag = etag
 		}
 		return size, ct, u, meta, err
 	}
@@ -185,6 +202,11 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		w.Header().Set("Accept-Ranges", "bytes")
+		// 客户端（huggingface_hub 等）靠 ETag 判定本地副本是否过期：
+		// LFS 用 X-Linked-Etag 的 sha256，非 LFS 用上游 ETag（git blob 对象 ID）。
+		if etag := headClientETag(headLinkedDigest, headETag); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
 		w.Header().Set("X-Cache", "MISS")
 		w.Header().Set("X-Cistern-Strategy", "proxy")
 		downloader.ApplyHubFileMetaHeaders(w, hubMeta, nil)
@@ -255,6 +277,17 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		seeded.CopyFrom(headHubMeta)
 	}
 
+	// 上游没有索引/索引摘要的模块（HF 非 LFS 文件）：ETag 就是 git blob 对象 ID，
+	// 直接拿来当期望摘要，避免这类小文件只能落成「无可信哈希」。
+	// LFS/Xet 文件的 ETag 是 CAS 哈希（不是内容摘要），已有 X-Linked-Etag 覆盖，跳过。
+	if expectedSHA == "" && headETag != "" && headLinkedDigest == "" {
+		if deriver, ok := plat.(platform.HeadDigestDeriver); ok {
+			if d := deriver.ExpectedDigestFromHead(r.URL.Path, headETag); d != "" {
+				expectedSHA = d
+			}
+		}
+	}
+
 	fileBoost := boost
 	if !prefetch && (skipHead || !hasSize) {
 		// 无大小信息（跳过 HEAD / HEAD 失败）时默认插队，避免被预取占满
@@ -286,6 +319,7 @@ func (s *Server) handlePackage(w http.ResponseWriter, r *http.Request, m *router
 		HasKnownSize:   hasSize,
 		KnownSize:      size,
 		LinkedDigest:   headLinkedDigest,
+		MutableSource:  mutableSource,
 		ExpectedSHA256: expectedSHA,
 		RangeHeader:    r.Header.Get("Range"),
 		OnAcquired:     onAcquired,
@@ -535,4 +569,20 @@ func (s *Server) servePackageHit(w http.ResponseWriter, r *http.Request, entry *
 	}
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	return "miss", "cache", fmt.Errorf("method not allowed")
+}
+
+// headClientETag 给客户端用的强校验器：优先 HF X-Linked-Etag 的 sha256（LFS 文件），
+// 否则回上游 ETag（非 LFS 文件就是 git blob 对象 ID）。都没有则返回空，不伪造。
+func headClientETag(linkedDigest, upstreamETag string) string {
+	if linkedDigest != "" {
+		return `"` + strings.ToLower(linkedDigest) + `"`
+	}
+	etag := strings.TrimSpace(upstreamETag)
+	if etag == "" {
+		return ""
+	}
+	if !strings.HasPrefix(etag, `"`) && !strings.HasPrefix(etag, `W/"`) {
+		etag = `"` + etag + `"`
+	}
+	return etag
 }

@@ -13,7 +13,7 @@ import (
 
 var (
 	manifestPathRe = regexp.MustCompile(`(?i)^/v2/(.+)/manifests/([^/]+)$`)
-	blobPathRe     = regexp.MustCompile(`(?i)^/v2/(.+)/blobs/(sha256:[a-f0-9]+)$`)
+	blobPathRe     = regexp.MustCompile(`(?i)^/v2/(.+)/blobs/((?:sha256|sha512):[a-f0-9]+)$`)
 	imageRefRe     = regexp.MustCompile(`(?i)^(?:(?:[a-z0-9]+(?:[._-][a-z0-9]+)*)/)*[a-z0-9]+(?:[._-][a-z0-9]+)*(?:[:][a-z0-9][a-z0-9._-]*)?$`)
 )
 
@@ -263,4 +263,13 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// IsReferrersPath 是否为 OCI 1.1 可选的 referrers API（/v2/<name>/referrers/<digest>）。
+func IsReferrersPath(p string) bool {
+	if !strings.HasPrefix(p, "/v2/") {
+		return false
+	}
+	rest := strings.TrimPrefix(p, "/v2/")
+	return strings.Contains(rest, "/referrers/")
 }

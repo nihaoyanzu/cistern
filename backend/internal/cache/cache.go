@@ -22,8 +22,10 @@ import (
 	"time"
 
 	"go.etcd.io/bbolt"
+	"golang.org/x/crypto/blake2b"
 
 	"github.com/nihaoyanzu/cistern/internal/cachekey"
+	"github.com/nihaoyanzu/cistern/internal/gitsha1"
 	"github.com/nihaoyanzu/cistern/internal/store"
 )
 
@@ -776,6 +778,34 @@ func (m *Manager) SetRepoCommit(key, commit string) error {
 	return m.putMetaLocked(&entry)
 }
 
+// SetDigest 回填校验通过的条目摘要（只用于补全缺失的 sha256，不覆盖已有值）。
+// 有了入库摘要，之后的命中校验与跨源复用就不必再依赖索引或上次扫描结果。
+func (m *Manager) SetDigest(key, digest string) error {
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	if trustedDigestHex(digest) == "" {
+		return fmt.Errorf("invalid sha256 digest")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var entry Entry
+	err := m.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(bucketMeta)
+		v := b.Get([]byte(key))
+		if v == nil {
+			return fmt.Errorf("miss")
+		}
+		return json.Unmarshal(v, &entry)
+	})
+	if err != nil {
+		return err
+	}
+	if entry.Digest != "" {
+		return nil
+	}
+	entry.Digest = digest
+	return m.putMetaLocked(&entry)
+}
+
 func (m *Manager) Put(key, srcPath, contentType string, ttlSeconds int, meta Meta) (*Entry, error) {
 	if strings.TrimSpace(meta.SourceURL) == "" || strings.TrimSpace(meta.Kind) == "" {
 		return nil, fmt.Errorf("cache meta requires source_url and kind")
@@ -859,7 +889,12 @@ func (m *Manager) Put(key, srcPath, contentType string, ttlSeconds int, meta Met
 		return nil, err
 	}
 	etag := ""
+	upstreamDigest := storedUpstreamDigest(meta.UpstreamDigest)
 	switch {
+	case strings.HasPrefix(upstreamDigest, "git-sha1:"):
+		// HF 非 LFS 文件：客户端（huggingface_hub）拿 ETag 与 git blob 对象 ID 比对，
+		// 必须回这个值；用 sha256 会被判成远端内容变了，导致每次重复下载。
+		etag = `"` + strings.TrimPrefix(upstreamDigest, "git-sha1:") + `"`
 	case digestHex != "":
 		etag = `"` + digestHex + `"`
 	case trustedDigestHex(meta.UpstreamDigest) != "":
@@ -882,7 +917,7 @@ func (m *Manager) Put(key, srcPath, contentType string, ttlSeconds int, meta Met
 		Digest:         digestHex,
 		ETag:           etag,
 		UpstreamETag:   meta.UpstreamETag,
-		UpstreamDigest: trustedDigestHex(meta.UpstreamDigest),
+		UpstreamDigest: storedUpstreamDigest(meta.UpstreamDigest),
 		RepoCommit:     meta.RepoCommit,
 	}
 	if err := m.putMetaLocked(entry); err != nil {
@@ -1704,6 +1739,20 @@ func (m *Manager) evictLocked(protectKeys ...string) error {
 }
 
 // trustedDigestHex 仅接受已是裸 sha256 hex 的可信摘要；SRI 等仍走整文件校验。
+// storedUpstreamDigest 保留上游声明的可用摘要：sha256 hex，或 HF 非 LFS 文件的
+// git blob 对象 ID（git-sha1:<40 hex>）。后者只有带上 blob 头才能校验，
+// 用前缀区分于普通 sha1(内容)。
+func storedUpstreamDigest(v string) string {
+	if h := trustedDigestHex(v); h != "" {
+		return h
+	}
+	low := strings.ToLower(strings.TrimSpace(v))
+	if strings.HasPrefix(low, "git-sha1:") && gitsha1.Valid(strings.TrimPrefix(low, "git-sha1:")) {
+		return low
+	}
+	return ""
+}
+
 func trustedDigestHex(digest string) string {
 	d := strings.ToLower(strings.TrimSpace(digest))
 	if len(d) != 64 {
@@ -1738,6 +1787,23 @@ func fileSHA1Hex(path string) (string, error) {
 	}
 	defer f.Close()
 	h := sha1.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// fileBlake2bHex 计算 blake2b-256（PyPI 内容寻址路径使用的算法）。
+func fileBlake2bHex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		return "", err
+	}
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
@@ -1796,6 +1862,28 @@ func verifyAndNormalizeDigest(path, expected string) (string, error) {
 		}
 		if sum != want {
 			return "", fmt.Errorf("sha1 mismatch: want %s got %s", want, sum)
+		}
+		return sumHex, nil
+	case strings.HasPrefix(exp, "blake2b:"):
+		// PyPI 内容寻址路径 /packages/ab/cd/<60 hex>/ 上的 blake2b-256；入库同样换算成 sha256。
+		want := strings.ToLower(strings.TrimPrefix(exp, "blake2b:"))
+		sum, err := fileBlake2bHex(path)
+		if err != nil {
+			return "", err
+		}
+		if sum != want {
+			return "", fmt.Errorf("blake2b mismatch: want %s got %s", want, sum)
+		}
+		return sumHex, nil
+	case strings.HasPrefix(exp, "git-sha1:"):
+		// Hugging Face 非 LFS 文件：上游 ETag 是 git blob 对象 ID，带 blob 头才是它。
+		want := strings.ToLower(strings.TrimPrefix(exp, "git-sha1:"))
+		sum, err := gitsha1.File(path)
+		if err != nil {
+			return "", err
+		}
+		if sum != want {
+			return "", fmt.Errorf("git-sha1 mismatch: want %s got %s", want, sum)
 		}
 		return sumHex, nil
 	default:

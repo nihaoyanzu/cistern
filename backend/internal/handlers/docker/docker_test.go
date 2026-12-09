@@ -200,3 +200,15 @@ func TestParseBearerChallenge(t *testing.T) {
 		t.Fatal("nil header accepted")
 	}
 }
+
+func TestIsReferrersPath(t *testing.T) {
+	if !IsReferrersPath("/v2/library/hello-world/referrers/sha256:abc") {
+		t.Fatal("referrers path not recognized")
+	}
+	if IsReferrersPath("/v2/library/hello-world/manifests/latest") {
+		t.Fatal("manifest path misdetected as referrers")
+	}
+	if IsReferrersPath("/v2/library/hello-world/blobs/sha256:abc") {
+		t.Fatal("blob path misdetected as referrers")
+	}
+}

@@ -218,10 +218,99 @@ func ResolveFileURL(upstream, repoType, repoID, revision, filePath string) strin
 
 // TreeEntry Hub tree API 条目。
 type TreeEntry struct {
-	Type string `json:"type"`
-	Path string `json:"path"`
-	Size int64  `json:"size"`
+	Type string   `json:"type"`
+	Path string   `json:"path"`
+	Size int64    `json:"size"`
+	OID  string   `json:"oid"`
+	LFS  *TreeLFS `json:"lfs"`
+}
+
+// TreeLFS LFS 指针信息（oid 为文件内容的 sha256）。
+type TreeLFS struct {
 	OID  string `json:"oid"`
+	Size int64  `json:"size"`
+}
+
+// EntryDigest 返回可用于内容校验的摘要：
+// LFS 文件是 sha256（= LFS oid）；普通文件的 oid 是 git blob 对象 ID（sha1），
+// 需要按 git 对象头计算，故加 git-sha1: 前缀区分于普通 sha1(内容)。
+func EntryDigest(e TreeEntry) (string, bool) {
+	if !strings.EqualFold(e.Type, "file") {
+		return "", false
+	}
+	if e.LFS != nil {
+		if d := lowerHexOf(e.LFS.OID, 64); d != "" {
+			return d, true
+		}
+	}
+	if d := lowerHexOf(e.OID, 64); d != "" {
+		return d, true
+	}
+	if d := lowerHexOf(e.OID, 40); d != "" {
+		return "git-sha1:" + d, true
+	}
+	return "", false
+}
+
+func lowerHexOf(s string, want int) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != want {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return s
+}
+
+// ParseFileURL 从 /<repo>/resolve/<rev>/<file>（或 /datasets/…）解析仓库与文件路径。
+// 仓库 id 可以是单段（legacy，如 bert-base-uncased）或 owner/repo 两段。
+func ParseFileURL(raw string) (RepoRef, string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return RepoRef{}, "", false
+	}
+	p := raw
+	if u, err := url.Parse(raw); err == nil && u.Path != "" {
+		p = u.Path
+	}
+	parts := strings.Split(strings.Trim(normalizePath(p), "/"), "/")
+	repoType := "models"
+	base := 0
+	if len(parts) > 0 && strings.EqualFold(parts[0], "datasets") {
+		repoType = "datasets"
+		base = 1
+	}
+	marker := -1
+	for i := base; i+2 < len(parts); i++ {
+		if parts[i] == "resolve" || parts[i] == "raw" {
+			marker = i
+			break
+		}
+	}
+	if marker <= base {
+		return RepoRef{}, "", false
+	}
+	id := strings.Join(parts[base:marker], "/")
+	rev := parts[marker+1]
+	file := strings.Join(parts[marker+2:], "/")
+	if id == "" || rev == "" || file == "" {
+		return RepoRef{}, "", false
+	}
+	return RepoRef{RepoType: repoType, ID: id, Revision: rev}, file, true
+}
+
+// PinnedRevision 判断 revision 是否是不可变提交号（40/64 位十六进制）。
+// 只有不可变的 revision 才能把摘要长期记住，否则上游更新会被旧摘要误判成哈希不符。
+func PinnedRevision(revision string) bool {
+	revision = strings.TrimSpace(revision)
+	if lowerHexOf(revision, 64) != "" {
+		return true
+	}
+	return lowerHexOf(revision, 40) != ""
 }
 
 // ParseTreeEntries 解析 tree JSON（数组）。

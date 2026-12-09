@@ -52,6 +52,20 @@ func MatchMaven(path string, r Routes) *router.Match {
 	}
 
 	rel := mavenhandler.StripMaven2Prefix(path)
+	// 校验副文件（.sha1/.md5/.sha256/.sha512）只是制品旁的元数据，本身没有可信摘要，
+	// 按索引缓存即可；否则会被当成普通制品入库，在"校验"里显示成一片"无可信哈希"。
+	if mavenhandler.IsChecksumPath(path) {
+		return &router.Match{
+			Platform:         "maven",
+			Strategy:         router.StrategyProxy,
+			UpstreamBase:     fileUp,
+			TargetURL:        mavenhandler.TargetURL(fileUp, rel),
+			IsIndex:          true,
+			SmallFileBoost:   true,
+			ReadOnly:         true,
+			SkipUpstreamHead: true,
+		}
+	}
 	if mavenhandler.IsPackagePath(path) {
 		return &router.Match{
 			Platform:         "maven",

@@ -34,6 +34,12 @@ func (e *Engine) HeadProbe(ctx context.Context, rawURL string, headers http.Head
 	return r.Size, r.CT, r.FinalURL, r.LinkedDigest, err
 }
 
+// HeadProbeMeta 同 HeadProbe，另外带回 ETag（HF 对非 LFS 文件返回的是 git blob 对象 ID）。
+func (e *Engine) HeadProbeMeta(ctx context.Context, rawURL string, headers http.Header) (int64, string, string, string, string, error) {
+	r, err := e.headProbe(ctx, Options{URL: rawURL, Headers: headers})
+	return r.Size, r.CT, r.FinalURL, r.LinkedDigest, r.ETag, err
+}
+
 func (e *Engine) headWithETag(ctx context.Context, opt Options) (int64, string, string, string, error) {
 	r, err := e.headProbe(ctx, opt)
 	return r.Size, r.CT, r.FinalURL, r.ETag, err

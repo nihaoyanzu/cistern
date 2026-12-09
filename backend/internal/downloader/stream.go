@@ -533,13 +533,17 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 	}
 	// 流式路径已用 streamHash 校验过时跳过 verifyAndRemember，避免大文件客户端下完后还卡数十分钟才 Put
 	if !digestTrusted {
-		if err := verifyAndRemember(dataPath, opt); err != nil {
+		sum, err := verifyAndRemember(dataPath, opt)
+		if err != nil {
 			if headerWritten {
 				abortHTTPBody(w)
 			}
 			discard = true
 			return nil, ct, written, &FailError{Code: CodeDigestMismatch, Msg: err.Error(), Class: ClassContentChanged, Cause: errDigestMismatch}
-		} else if strings.TrimSpace(digest) != "" {
+		}
+		if sum != "" {
+			// 入库统一用 sha256，避免 cache.Put 再整文件重算
+			digest = sum
 			digestTrusted = true
 		}
 	}
@@ -549,7 +553,7 @@ func (e *Engine) streamToClientAndCache(ctx context.Context, w http.ResponseWrit
 		SourceURL:      opt.metaSource(),
 		Kind:           opt.metaKind(),
 		Digest:         digest,
-		UpstreamDigest: opt.LinkedDigest,
+		UpstreamDigest: opt.upstreamDigestForMeta(),
 		DigestTrusted:  digestTrusted,
 		DeleteEpoch:    opt.DeleteEpoch,
 		GuardDelete:    true,

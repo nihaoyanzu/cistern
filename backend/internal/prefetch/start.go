@@ -98,6 +98,16 @@ func (s *Service) startOneAttempt(ctx context.Context, rawURL, platHint string, 
 					downloader.RememberDigest(rawURL, sha)
 				}
 			}
+			// 索引摘要缺失时按平台能力补种（PyPI 用内容寻址路径的 blake2b-256，
+			// Maven 拉 .sha256/.sha1 副文件），否则预取原件只能入库为「无可信哈希」。
+			if expectedSHA == "" {
+				if seeder, ok := plat.(platform.DigestSeeder); ok {
+					if d := seeder.SeedExpectedDigest(cctx, rawURL, cfg); d != "" {
+						expectedSHA = d
+						downloader.RememberDigestValue(rawURL, d)
+					}
+				}
+			}
 			if auther, ok := plat.(platform.UpstreamAuther); ok {
 				if err := auther.InjectUpstreamAuth(cctx, headers, cfg, reqPath); err != nil {
 					s.sched.MarkRunning(taskID)
